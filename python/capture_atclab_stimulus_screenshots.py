@@ -1,5 +1,10 @@
 """
-Render clean ATCLAB conflict/non-conflict stimulus examples for papers.
+Render clean ATC stimulus examples for the aid-confidence study.
+
+Writes, for conflict and non-conflict example trials:
+  - calibration frames (no aid, as in the unaided CALIBRATION block), and
+  - one aided frame per confidence condition (AID_NOCONF masked bar,
+    AID_ALIGNED / AID_OVER / AID_UNDER bar + number at a representative value).
 
 Example:
 
@@ -31,7 +36,7 @@ import pygame
 import atclab as task
 
 
-DEFAULT_OUTPUT_DIR = Path("atclab_stimulus_screenshots")
+DEFAULT_OUTPUT_DIR = Path("aid_confidence_stimulus_screenshots")
 DEFAULT_RESOLUTION = "1512x982"
 DEFAULT_SEED = 20260623
 DEFAULT_PARTICIPANT = 1
@@ -46,6 +51,9 @@ MANIFEST_FIELDS = [
     "is_conflict",
     "aid_state",
     "aid_label",
+    "block",
+    "confidence_condition",
+    "aid_confidence",
     "participant",
     "key_conflict",
     "key_nonconf",
@@ -70,8 +78,8 @@ MANIFEST_FIELDS = [
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Render four clean ATCLAB stimulus screenshots: conflict/manual, "
-            "nonconflict/manual, conflict/aided, and nonconflict/aided."
+            "Render ATC aid-confidence stimulus screenshots: calibration (no aid) and "
+            "one aided frame per confidence condition, for conflict and non-conflict trials."
         )
     )
     parser.add_argument(
@@ -225,57 +233,58 @@ def make_example_trial(*, conflict: bool, seed: int) -> task.TrialSpec:
     raise RuntimeError(f"could not generate a clear {label} example trial")
 
 
+def representative_confidence(condition: str):
+    """Rounded aid-correct class mean for a confidence condition (None if not shown)."""
+    spec = task.CONFIDENCE_CONDITIONS[condition]
+    if not spec["shown"]:
+        return None
+    m_correct, _, _ = task.confidence_class_means(spec["target_mean"], spec["sd"])
+    return int(round(m_correct))
+
+
 def screenshot_specs(conflict_trial: task.TrialSpec, nonconflict_trial: task.TrialSpec) -> list[dict]:
-    return [
-        {
-            "filename": "conflict_manual.png",
-            "stimulus": "CONFLICT",
-            "aid_state": "manual",
-            "aid_label": task.MASKED_AID_BANNER_TEXT,
-            "trial": replace(conflict_trial, automation=None, auto_delay=0.0),
+    specs = []
+    for stim, base_trial, label in (
+        ("CONFLICT", conflict_trial, "CONFLICT"),
+        ("NONCONFLICT", nonconflict_trial, "NON-CONF"),
+    ):
+        specs.append({
+            "filename": f"{stim.lower()}_calibration.png",
+            "stimulus": stim,
+            "aid_state": "unaided",
+            "aid_label": "",
+            "block": "CALIBRATION",
+            "confidence_condition": "",
+            "aid_confidence": None,
+            "trial": replace(base_trial, automation=None, auto_delay=0.0,
+                             aid_confidence=None, confidence_condition=None),
             "show_automation": False,
-            "show_masked_banner": True,
-        },
-        {
-            "filename": "nonconflict_manual.png",
-            "stimulus": "NONCONFLICT",
-            "aid_state": "manual",
-            "aid_label": task.MASKED_AID_BANNER_TEXT,
-            "trial": replace(nonconflict_trial, automation=None, auto_delay=0.0),
-            "show_automation": False,
-            "show_masked_banner": True,
-        },
-        {
-            "filename": "conflict_aided.png",
-            "stimulus": "CONFLICT",
-            "aid_state": "aided",
-            "aid_label": "CONFLICT",
-            "trial": replace(
-                conflict_trial,
-                automation="CONFLICT",
-                auto_delay=0.0,
-                auto_fail=False,
-                auto_fail_prop=None,
-            ),
-            "show_automation": True,
             "show_masked_banner": False,
-        },
-        {
-            "filename": "nonconflict_aided.png",
-            "stimulus": "NONCONFLICT",
-            "aid_state": "aided",
-            "aid_label": "NON-CONF",
-            "trial": replace(
-                nonconflict_trial,
-                automation="NON-CONF",
-                auto_delay=0.0,
-                auto_fail=False,
-                auto_fail_prop=None,
-            ),
-            "show_automation": True,
-            "show_masked_banner": False,
-        },
-    ]
+        })
+        for block_name in task.MAIN_BLOCK_NAMES:
+            cond = task.CONFIDENCE_CONDITION_BY_BLOCK[block_name]
+            conf = representative_confidence(cond)
+            specs.append({
+                "filename": f"{stim.lower()}_{block_name.lower()}.png",
+                "stimulus": stim,
+                "aid_state": "aided",
+                "aid_label": label,
+                "block": block_name,
+                "confidence_condition": cond,
+                "aid_confidence": conf,
+                "trial": replace(
+                    base_trial,
+                    automation=label,
+                    auto_delay=0.0,
+                    auto_fail=False,
+                    auto_fail_prop=None,
+                    aid_confidence=conf,
+                    confidence_condition=cond,
+                ),
+                "show_automation": True,
+                "show_masked_banner": False,
+            })
+    return specs
 
 
 def metadata_row(
@@ -295,6 +304,9 @@ def metadata_row(
         "is_conflict": int(bool(trial.is_conflict)),
         "aid_state": spec["aid_state"],
         "aid_label": spec["aid_label"],
+        "block": spec["block"],
+        "confidence_condition": spec["confidence_condition"],
+        "aid_confidence": "" if spec["aid_confidence"] is None else int(spec["aid_confidence"]),
         "participant": int(participant),
         "key_conflict": key_mapping["conflict_label"],
         "key_nonconf": key_mapping["nonconflict_label"],
@@ -312,7 +324,7 @@ def metadata_row(
         "ac2_speed": round(float(trial.ac2_speed), 3),
         "callsign1": trial.callsign1,
         "callsign2": trial.callsign2,
-        "automation_correct": "" if spec["aid_state"] == "manual" else 1,
+        "automation_correct": "" if spec["aid_state"] == "unaided" else 1,
     }
 
 
@@ -348,7 +360,8 @@ def render_screens(
 
     paths = []
     rows = []
-    for idx, spec in enumerate(screenshot_specs(conflict_trial, nonconflict_trial)):
+    specs = screenshot_specs(conflict_trial, nonconflict_trial)
+    for idx, spec in enumerate(specs):
         trial = spec["trial"]
         task.draw_trial_frame_state(
             surface,
@@ -356,7 +369,7 @@ def render_screens(
             fonts["info_font"],
             trial,
             trial_idx=idx,
-            total_trials=4,
+            total_trials=len(specs),
             elapsed=elapsed,
             aid_label_font=fonts["aid_label_font"],
             aid_font=fonts["aid_font"],
@@ -416,7 +429,7 @@ def main() -> int:
     finally:
         pygame.quit()
 
-    print(f"Wrote {len(written) - 1} ATCLAB stimulus screenshots to {output_dir}")
+    print(f"Wrote {len(written) - 1} ATC aid-confidence stimulus screenshots to {output_dir}")
     print(f"Manifest: {output_dir / 'manifest.csv'}")
     print(f"Participant: {args.participant}")
     print(f"Resolution: {width}x{height}")

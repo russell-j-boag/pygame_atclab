@@ -514,12 +514,24 @@ class TaskIntegrationTests(unittest.TestCase):
             self.assertTrue(t.stopped and t.closed)
 
     def test_design_constants_counterbalance_and_staircase_unchanged(self):
-        self.assertEqual([b['N_TRIALS'] for b in task.BLOCKS],[300,500,500,500])
-        self.assertEqual([b['AUTOMATION_ACC'] for b in task.BLOCKS],[1.,1.,.95,.65])
+        # Aid-confidence design: 300 calibration trials, then four 375-trial aided
+        # blocks with an 80% aid that differ only in the confidence condition.
+        self.assertEqual([b['name'] for b in task.BLOCKS],
+                         ['CALIBRATION','AID_NOCONF','AID_ALIGNED','AID_OVER','AID_UNDER'])
+        self.assertEqual([b['N_TRIALS'] for b in task.BLOCKS],[300,375,375,375,375])
+        self.assertEqual([b['AUTOMATION_ACC'] for b in task.BLOCKS],[1.,.8,.8,.8,.8])
+        self.assertEqual([b['AUTOMATION_ON'] for b in task.BLOCKS],[False,True,True,True,True])
+        self.assertEqual([b['CONFIDENCE_CONDITION'] for b in task.BLOCKS],
+                         [None,'none','aligned','over','under'])
+        self.assertEqual([b['STAIRCASE_ON'] for b in task.BLOCKS],[True,False,False,False,False])
         self.assertTrue(all(b['TARGET_ACC']==.8 and not b['DRT_ON'] for b in task.BLOCKS))
         self.assertEqual(task.DEADLINE_SEC,10.)
-        orders={tuple(task.counterbalanced_block_ordering(pid)[0]) for pid in range(1,13)}
-        self.assertEqual(len(orders),6)
+        self.assertEqual({k:v['target_mean'] for k,v in task.CONFIDENCE_CONDITIONS.items()},
+                         {'none':None,'aligned':80.,'over':95.,'under':65.})
+        self.assertEqual(task.CONFIDENCE_TARGET_R,.9)
+        orders={tuple(task.counterbalanced_block_ordering(pid)[0]) for pid in range(1,49)}
+        self.assertEqual(len(orders),24)
+        self.assertEqual(task.COUNTERBALANCE_CYCLE_N,48)
         app=task.ATCLabApp.__new__(task.ATCLabApp)
         app.staircase=task.DomGapStaircase(on=True,target_acc=.8)
         before=app.staircase.gap_nm
@@ -589,7 +601,7 @@ class TaskIntegrationTests(unittest.TestCase):
             run=subprocess.run([shutil.which('Rscript'),str(ROOT/'collate_data.R'),str(source),str(dest)],
                                cwd=td,capture_output=True,text=True,timeout=60)
             self.assertEqual(run.returncode,0,run.stderr[-5000:])
-            for name in ('data_atc_all.csv','data_atc.csv'):
+            for name in ('data_aid_confidence_all.csv','data_aid_confidence.csv'):
                 with (dest/name).open() as f: rows=list(csv.DictReader(f))
                 self.assertEqual(len(rows),6)
                 historical=[r for r in rows if r['participant_id']=='1']
@@ -603,12 +615,12 @@ class TaskIntegrationTests(unittest.TestCase):
                     self.assertAlmostEqual(float(current[i]['response_timestamp_s'])-float(current[i]['stimulus_onset_s']),expected_rt,places=10)
                 self.assertAlmostEqual(float(current[1]['rt_s'])-float(current[0]['rt_s']),.0005,places=10)
                 self.assertIn(current[2]['rt_s'],('','NA'))
-                if name=='data_atc_all.csv':
+                if name=='data_aid_confidence_all.csv':
                     self.assertTrue({'is_PM','flash_onsets','flash_rts','TTMS','angle_deg'}<=set(rows[0]))
                     flash_rts=[float(r['flash_rts'].split(';')[0]) for r in current[:2]]
                     self.assertAlmostEqual(flash_rts[1]-flash_rts[0],.0005,places=10)
                     self.assertAlmostEqual(flash_rts[0],.060123456789-(.007+2*(1/60+.007)),places=10)
-            for name in ('data_atc_postblock_all.csv','data_atc_sliders_all.csv'):
+            for name in ('data_aid_confidence_postblock_all.csv','data_aid_confidence_sliders_all.csv'):
                 with (dest/name).open() as f: rows=list(csv.DictReader(f))
                 self.assertEqual({r['participant_id']:r['response'] for r in rows},{'1':'4','2':'5'})
             historical_source=Path(td)/'historical'; historical_source.mkdir()
@@ -618,7 +630,7 @@ class TaskIntegrationTests(unittest.TestCase):
             run=subprocess.run([shutil.which('Rscript'),str(ROOT/'collate_data.R'),str(historical_source),str(historical_dest)],
                                cwd=td,capture_output=True,text=True,timeout=60)
             self.assertEqual(run.returncode,0,run.stderr[-3000:])
-            for name in ('data_atc_all.csv','data_atc.csv'):
+            for name in ('data_aid_confidence_all.csv','data_aid_confidence.csv'):
                 with (historical_dest/name).open() as f: rows=list(csv.DictReader(f))
                 self.assertEqual([float(r['rt_s']) for r in rows],[old['rt_s'],0.,10.])
                 self.assertTrue(set(rt.AUDIT_FIELDS).isdisjoint(rows[0]))

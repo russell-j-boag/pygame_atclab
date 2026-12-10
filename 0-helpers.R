@@ -21,7 +21,7 @@ validate_block <- function(block) {
   
   b <- toupper(trimws(block))
   
-  valid <- c("TRAINING", "CALIBRATION", "MANUAL", "AUTOMATION1", "AUTOMATION2")
+  valid <- c("CALIBRATION", "AID_NOCONF", "AID_ALIGNED", "AID_OVER", "AID_UNDER")
   
   if (!(b %in% valid)) {
     stop(
@@ -51,6 +51,14 @@ run_instructions <- function(atclab_script = "python/instructions.py",
 
 
 # Helper function to run task
+#
+# The full session (no `block`) runs CALIBRATION then the four aided blocks in
+# the participant's counterbalanced order; the participant number is typed on
+# the first pygame screen. Block lengths, aid accuracy (80%) and confidence
+# conditions are defined in python/atclab.py, so `n_trials`, `automation_on`
+# and `automation_acc` do not change the session (each block sets its own).
+# `pilot = TRUE` runs a short session (40 calibration trials, 20 per aided
+# block) whose output files carry a _PILOT_ tag.
 run_atclab <- function(n_trials         = 20,
                        seed             = NULL,
                        conda_env        = "r-pygame",
@@ -63,11 +71,13 @@ run_atclab <- function(n_trials         = 20,
                        width            = NULL,
                        height           = NULL,
                        block            = NULL,
+                       pilot            = FALSE,
                        extra_args       = NULL) {
   stopifnot(file.exists(atclab_script))
   stopifnot(is.numeric(n_trials), length(n_trials) == 1, n_trials > 0)
   stopifnot(is.numeric(pm_prop), length(pm_prop) == 1, pm_prop >= 0, pm_prop <= 1)
   stopifnot(is.logical(automation_on), length(automation_on) == 1)
+  stopifnot(is.logical(pilot), length(pilot) == 1)
   stopifnot(is.numeric(automation_acc), length(automation_acc) == 1,
             automation_acc >= 0, automation_acc <= 1)
   
@@ -82,6 +92,10 @@ run_atclab <- function(n_trials         = 20,
   
   if (!is.null(block)) {
     args <- c(args, "--block", block)
+  }
+
+  if (isTRUE(pilot)) {
+    args <- c(args, "--pilot")
   }
   
   if (!is.null(seed)) {
@@ -125,8 +139,13 @@ run_atclab <- function(n_trials         = 20,
   invisible(status)
 }
 
-# # You can run one block at a time by selecting a specific block:
+# # You can run one block at a time by selecting a specific block
+# # (aided blocks reuse the participant's latest CALIBRATION DOMS summary):
 # run_atclab(block = "CALIBRATION")
-# run_atclab(block = "MANUAL")
-# run_atclab(block = "AUTOMATION1")
-# run_atclab(block = "AUTOMATION2")
+# run_atclab(block = "AID_NOCONF")
+# run_atclab(block = "AID_ALIGNED")
+# run_atclab(block = "AID_OVER")
+# run_atclab(block = "AID_UNDER")
+#
+# # Short pilot session (files tagged _PILOT_):
+# run_atclab(pilot = TRUE)

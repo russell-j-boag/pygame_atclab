@@ -2,10 +2,22 @@
 rm(list = ls())
 
 # Optional positional directories allow tests without touching study outputs.
+# Files from --pilot sessions (tagged _PILOT_) are skipped unless the flag
+# --include-pilot is given.
 args <- commandArgs(trailingOnly = TRUE)
-if (length(args) > 2L) stop("Usage: Rscript collate_data.R [input_dir] [output_dir]")
+include_pilot <- "--include-pilot" %in% args
+args <- setdiff(args, "--include-pilot")
+if (length(args) > 2L) stop("Usage: Rscript collate_data.R [input_dir] [output_dir] [--include-pilot]")
 input_dir <- if (length(args) >= 1L) args[[1L]] else "output"
 output_dir <- if (length(args) >= 2L) args[[2L]] else "data"
+drop_pilot <- function(paths) {
+  if (include_pilot) paths else paths[!grepl("_PILOT_", basename(paths), fixed = TRUE)]
+}
+confidence_columns <- c(
+  "counterbalance_row", "condition_order_idx", "block_order", "pilot",
+  "confidence_condition", "aid_confidence", "aid_confidence_shown",
+  "conf_target_mean", "conf_target_r", "followed_aid"
+)
 dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 timing_audit_columns <- c(
   "rt_timing_version", "rt_backend_version", "stimulus_onset_s",
@@ -22,11 +34,17 @@ library("purrr")
 # 1) First collate all choice-RT results files ----------------------------
 
 # Find all complete results files
-files <- list.files(
+files <- drop_pilot(list.files(
   input_dir,
   pattern = "^results_.*_b00_ALL\\.csv$",
   full.names = TRUE
-)
+))
+if (length(files) == 0L) {
+  stop(
+    "No results_*_b00_ALL.csv files found in ", sQuote(input_dir),
+    if (include_pilot) "" else " (pilot files skipped; pass --include-pilot to collate them)"
+  )
+}
 
 # Make a file table
 file_tbl <- tibble(path = files) %>%
@@ -41,6 +59,7 @@ latest_per_participant <- file_tbl %>%
   group_by(participant_id) %>%
   slice_max(order_by = mtime, n = 1, with_ties = FALSE) %>%
   ungroup()
+selected_trial_runs <- latest_per_participant
 
 # Show which files were selected
 print(latest_per_participant %>% select(participant_id, path, mtime))
@@ -59,7 +78,7 @@ str(dat)
 length(unique(dat$participant_id))
 
 # Save master CSV
-write_csv(dat, file.path(output_dir, "data_atc_all.csv"))
+write_csv(dat, file.path(output_dir, "data_aid_confidence_all.csv"))
 
 # To make the data more manageable, take a subset of relevant columns 
 dat <- latest_per_participant %>%
@@ -80,6 +99,7 @@ dat <- latest_per_participant %>%
     rt_s,
     correct,
     feedback,
+    any_of(confidence_columns),
     any_of(timing_audit_columns)
   )
 
@@ -92,17 +112,17 @@ str(dat)
 # View(dat)
 
 # Save master CSV
-write_csv(dat, file.path(output_dir, "data_atc.csv"))
+write_csv(dat, file.path(output_dir, "data_aid_confidence.csv"))
 
 
 # 2) Collate post-block questionnaire files -------------------------------
 
 # Find all complete post-block results files
-files <- list.files(
+files <- drop_pilot(list.files(
   input_dir,
   pattern = "^results_.*_b00_POSTBLOCK_ALL\\.csv$",
   full.names = TRUE
-)
+))
 
 # Make a file table
 file_tbl <- tibble(path = files) %>%
@@ -134,17 +154,17 @@ str(dat)
 # View(dat)
 
 # Save master CSV
-write_csv(dat, file.path(output_dir, "data_atc_postblock_all.csv"))
+write_csv(dat, file.path(output_dir, "data_aid_confidence_postblock_all.csv"))
 
 
 # 3) Collate post-block accuracy slider files -----------------------------
 
 # Find all complete post-block results files
-files <- list.files(
+files <- drop_pilot(list.files(
   input_dir,
   pattern = "^results_.*_b00_POSTBLOCK_SLIDERS_ALL\\.csv$",
   full.names = TRUE
-)
+))
 
 # Make a file table
 file_tbl <- tibble(path = files) %>%
@@ -176,4 +196,27 @@ str(dat)
 # View(dat)
 
 # Save master CSV
-write_csv(dat, file.path(output_dir, "data_atc_sliders_all.csv"))
+write_csv(dat, file.path(output_dir, "data_aid_confidence_sliders_all.csv"))
+
+
+# 4) Collate per-block confidence summaries --------------------------------
+# Summaries are kept only for the runs selected in step 1 (same participant and
+# run timestamp as the chosen b00_ALL file).
+
+run_prefixes <- sub("_b00_ALL\\.csv$", "", basename(selected_trial_runs$path))
+summary_files <- drop_pilot(list.files(
+  input_dir,
+  pattern = "^results_.*_CONFIDENCE_SUMMARY\\.csv$",
+  full.names = TRUE
+))
+summary_files <- summary_files[
+  vapply(basename(summary_files), function(f) any(startsWith(f, paste0(run_prefixes, "_b"))), logical(1))
+]
+print(summary_files)
+
+conf_summary <- if (length(summary_files) > 0L) {
+  bind_rows(lapply(summary_files, read_csv, show_col_types = FALSE))
+} else {
+  tibble()
+}
+write_csv(conf_summary, file.path(output_dir, "data_aid_confidence_summary.csv"))

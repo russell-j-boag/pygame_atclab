@@ -1,120 +1,114 @@
-# pygame_atclab
+# pygame_aid_confidence
 
-ATCLAB conflict detection task built in Pygame for studying decision-making and automation use. 
+ATC conflict-detection task (Pygame) for studying how displayed automation
+**confidence** affects reliance on an imperfect decision aid. Participants judge
+whether two aircraft will lose separation (CONFLICT / NON-CONF) while an 80%
+accurate aid gives a recommendation, plus a confidence display in some blocks.
 
-## Structure
-- Python experiment code in `/python`
-- Output data saved to `/output`
-- Plots saved to `/plots`
-- Analysis conducted in R
+## Design
 
-## Getting started
-- Run `0-setup_pygame.R` to install the required versions of python and pygame
-- Use `1-run_atclab.R` to launch task and pre-task instructions using the helper functions
+| Block | Trials | Aid | Confidence display |
+|---|---|---|---|
+| `CALIBRATION` | 300 | none | none (staircase to 80% accuracy) |
+| `AID_NOCONF` | 375 | 80% | masked bar with `##%` |
+| `AID_ALIGNED` | 375 | 80% | bar + number, mean 80% (matches aid accuracy) |
+| `AID_OVER` | 375 | 80% | bar + number, mean 95% (overconfident) |
+| `AID_UNDER` | 375 | 80% | bar + number, mean 65% (underconfident) |
 
-## Semester 1 2026 source archive
+- `CALIBRATION` always comes first. The participant's calibration DOMS
+  summary sets trial difficulty for all four aided blocks.
+- The four aided blocks follow a counterbalanced order. `COUNTERBALANCE_TABLE`
+  in `python/atclab.py` crosses all 24 orders with 2 key mappings
+  (D/J = CONFLICT/NON-CONF or flipped), giving 48 rows. Participant `p` uses row
+  `((p - 1) % 48) + 1`. Each block appears equally often in each position
+  across the 48 rows. Every consecutive 4 rows form a Latin square with 2
+  standard and 2 flipped mappings.
+- **Exact-count schedules** (`build_block_schedule`): in each block, half the
+  trials are conflicts (with one random extra when the count is odd). Exactly
+  80% of aided trials are aid-correct, with the aid errors split evenly across
+  conflict and non-conflict trials. The trial order is then shuffled.
+- **Confidence** (`generate_confidence_schedule`): integer values from 50 to 99,
+  drawn separately for aid-correct and aid-incorrect trials. The point-biserial
+  correlation with aid correctness is held at r = .90 in every condition; only
+  the mean and spread differ. Block means are exact to within ±0.5 and r lies in
+  [.88, .92] (rejection sampling). The bar fills from 50% (empty) to 100% (full),
+  with the number to the right.
+- Instructions describe the confidence display neutrally. Participants are not
+  told that confidence may be miscalibrated.
+- Post-block questions: accuracy sliders after every block (aid and self after
+  aided blocks); a trust Likert questionnaire after each aided block.
 
-The existing source ZIP is preserved byte-for-byte in
-[source_archives/semester1_2026](source_archives/semester1_2026/README.md).
-It was copied from `../pygame_atclab.zip`, which remains unchanged. Its tracked
-source files match the embedded Git revision `1de22e4f4d7c` from 23 March 2026.
-It retains the historical response timing and differs from the later pre-fix
-checkout. The manifest records provenance and ZIP/member checksums.
+## Running
 
-Future bundles must be built from current repository source and use
-`rt_timing_version = ptb_queue_flip_v1`. Include `python/response_timing.py`,
-`python/check_response_timing.py`, the updated task and dependency setup, and
-the normal launcher, helpers, project file, instructions and font. Include the
-current timing setup and validation guidance below. Use a distinct release name
-and source manifest; preserve the Semester 1 archive unchanged.
+```r
+source("0-helpers.R")
+run_instructions()            # instruction slides
+run_atclab()                  # full session; enter participant number on screen
+run_atclab(pilot = TRUE)      # short pilot: 40 calibration + 20 per aided block
+run_atclab(block = "AID_OVER")  # single block (uses the latest saved calibration)
+```
+
+Or run `1-run_atclab.R`. Run `0-setup_pygame.R` once to create the `r-pygame`
+environment.
+
+`--pilot` sessions still use exact counts (e.g., 16/20 aid-correct). Their
+files are tagged `_PILOT_`, and pilot and real calibrations are never mixed.
+
+## Outputs (`output/`)
+
+Per block: `results_pXXX_<timestamp>_bNN_<BLOCK>.csv` (trials),
+`..._CALIBRATION_DOMS_SUMMARY.csv`, `..._<BLOCK>_CONFIDENCE_SUMMARY.csv` (planned
+vs realised confidence mean, r, class means, range and proportion of trials
+following the aid), and post-block slider and Likert files. A full session also
+writes `_b00_ALL`, `_b00_POSTBLOCK_ALL` and `_b00_POSTBLOCK_SLIDERS_ALL` files.
+
+New trial columns: `counterbalance_row`, `condition_order_idx`, `block_order`,
+`pilot`, `confidence_condition`, `aid_confidence` (shown value; blank when not
+shown), `aid_confidence_shown`, `conf_target_mean`, `conf_target_r`,
+`followed_aid` (1/0 on aided trials with a conflict/non-conflict response).
+
+Collate with:
+
+```sh
+Rscript collate_data.R [input_dir] [output_dir] [--include-pilot]
+```
+
+This writes `data_aid_confidence_all.csv`, `data_aid_confidence.csv` (reduced),
+`data_aid_confidence_postblock_all.csv`, `data_aid_confidence_sliders_all.csv` and
+`data_aid_confidence_summary.csv`. Pilot files are skipped unless
+`--include-pilot` is given.
+
+Example stimulus frames for each condition:
+`python python/capture_atclab_stimulus_screenshots.py --overwrite`.
 
 ## Response timing
 
-New trials require `psychtoolbox==3.0.22.2` in the `r-pygame` environment.
-Keyboard acquisition uses a native asynchronous queue. RT is the original
-key-down timestamp minus `GetSecs()` recorded immediately after the first
-aircraft display flip. Drawing/readout delays are reported separately and do
-not enter RT. The queue starts before preparing that frame. Pre-onset presses
-are ignored; held keys require release before another down can respond.
-The first valid response is retained, including RTs below 200 ms, with no
-rounding of `rt_s` or `rt_ms`. Events at or after `TrialSpec.deadline` are
-excluded, while pre-deadline events retrieved later remain eligible.
-
-The 300-trial calibration, three 500-trial main blocks, 80% calibration target,
-95%/65% advice reliability, counterbalancing, scoring, and default 10-second
-deadline are unchanged. Custom trial deadlines remain supported. Aircraft
-start at their initial positions and move according to time since their first
-flip. Advanced advice remains a non-response preview; simultaneous and delayed
-advice retain their visibility rules. `aid_onset_s` and `aid_onset_ms` describe
-the signed configured delay, not a measured presentation timestamp.
-
-D/J retain the participant's conflict/nonconflict mapping. When PM is enabled,
-9 and keypad 9 compete for the first main response. When DRT is enabled, Space
-is processed separately from that same native event stream. Each flash is
-timestamped after its first visible flip; its response interval ends at the
-next flash onset (not at visual offset). `flash_onsets` remains relative to
-aircraft onset in seconds; `flash_rts` remains a semicolon-separated list with
-`NA` for missing responses. New values use round-trip float formatting.
-The scheduled blocks still disable DRT by default.
-
-Raw block files, combined participant files, and full/reduced collated files
-retain these optional audit columns:
-
-- `rt_timing_version`: `ptb_queue_flip_v1` for new trials.
-- `rt_backend_version`: the native package version.
-- `stimulus_onset_s`: the post-flip PTB clock reading.
-- `response_timestamp_s`: the accepted original key-down timestamp.
-- `n_ignored_pre_onset_keydowns`: main response downs after the initial held-state
-  snapshot and before onset.
-- `response_readout_delay_s`: retrieval time minus key-down time.
-
-Clock readings are monotonic timestamps with a backend-defined origin, not
-dates. Timeout RT/response timestamps remain blank. Historical values, including
-negative/zero RTs and old timeout conventions, are preserved without assigning
-them the new timing version. Existing run selection remains by file modification
-time independently within each export family.
-
-Collation accepts optional input/output directories and creates the output
-directory; defaults remain `output` and `data`:
+Unchanged from `pygame_atclab`: `rt_timing_version = ptb_queue_flip_v1`, which
+requires `psychtoolbox==3.0.22.2` in `r-pygame`. RT is the native key-down
+timestamp minus the post-flip onset timestamp. Pre-onset presses are ignored,
+and the first valid response is kept. Timing-audit columns (`rt_timing_version`,
+`rt_backend_version`, `stimulus_onset_s`, `response_timestamp_s`,
+`n_ignored_pre_onset_keydowns`, `response_readout_delay_s`) are retained through
+collation. See `CODEX_RT_TIMING_PORT_GUIDE.md`.
 
 ```sh
-Rscript collate_data.R /path/to/input /path/to/collated
-```
-
-## Timing validation
-
-Use the `r-pygame` Python interpreter. On the reference Mac:
-
-```sh
-PYTHON_BIN=/Users/rjb779/Library/r-miniconda-arm64/envs/r-pygame/bin/python
+PYTHON_BIN=~/Library/r-miniconda-arm64/envs/r-pygame/bin/python
 "$PYTHON_BIN" -m unittest discover -s tests -v
-"$PYTHON_BIN" python/check_response_timing.py --preflight --pm --drt
-"$PYTHON_BIN" python/check_response_timing.py --pm --drt
+"$PYTHON_BIN" python/check_response_timing.py --preflight
+"$PYTHON_BIN" python/check_response_timing.py
 ```
 
-Resolve the environment's interpreter locally on other computers. The tests
-use synthetic exports in temporary directories, including actual R collation
-with `dplyr`, `readr`, `stringr`, and `purrr`. Imports, `--help`, and screenshot
-generation do not initialise keyboard capture. Missing/wrong native backends
-fail visibly; there is no frame-based timing fallback.
+The tests cover schedules, confidence statistics, counterbalancing, pilot mode,
+and a full simulated pilot session followed by R collation (in temporary
+directories). Run the native timing check on every collection computer. On
+macOS, grant Input Monitoring access to Terminal or R/RStudio first.
 
-Run the native checks on every collection computer. On macOS, grant Input
-Monitoring access to the application launching Python (Terminal or R/RStudio),
-restart it, and run outside input-restricting sandboxes. During the interactive
-check, release keys between presses, respond to the red border with Space,
-then press the requested main key. Omit `--pm`/`--drt` to check only D/J.
-The diagnostic records original event timestamps, readout delays, configured
-and observed keys, and 0/8/20/50 ms stalls in a separate JSON artifact under
-`analysis_outputs/response_timing/` (or a new path supplied with `--output`).
-Timeouts or absent keys are missing validation evidence.
+## Provenance
 
-The 17 October 2026 port used the reference working files and SHA-256 snapshot
-listed in `CODEX_RT_TIMING_PORT_GUIDE.md`, based on target commit `758904db0c1c`.
-Validation evidence is recorded in `validation/response_timing_20261017.json`.
-Automated tests and queue preflights establish numerical precision and
-independence from rendering, not physical screen-to-keypress accuracy within
-±1 ms. Interactive physical-key checks and native Windows validation remain
-outstanding; Windows mapping tests alone do not establish native operation.
+Forked from `pygame_atclab@main` (commit `13a79529bb69`), which was imported
+unchanged as this repository's first commit (`c1d451b`). Analysis scripts, the
+Semester 1 2026 source archive and the timing validation JSON belong to the
+original study and were removed here; they remain in `pygame_atclab`.
 
 ## Author
 Russell J. Boag

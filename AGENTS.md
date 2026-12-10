@@ -1,0 +1,24 @@
+# Project Notes
+
+- Use the `r-pygame` conda environment for Pygame checks and task runs (`~/Library/r-miniconda-arm64/envs/r-pygame/bin/python` on the reference Mac). The default `python3` may not have `pygame` installed.
+- Run the tests with `"$PYTHON_BIN" -m unittest discover -s tests -v`. Headless renders need `SDL_VIDEODRIVER=dummy`.
+
+# Current Task Design
+
+- The session runs one unaided `CALIBRATION` block (300 trials, staircase to 80% accuracy), then four 375-trial aided blocks: `AID_NOCONF`, `AID_ALIGNED`, `AID_OVER`, `AID_UNDER`. There is no MANUAL block. Do not reintroduce one.
+- The aid is 80% accurate in every aided block. The blocks differ only in the confidence display: masked (`##%`), or bar + number with block mean 80 / 95 / 65.
+- Confidence values are integers from 50 to 99, with point-biserial r = .90 with aid correctness in every condition. Only the mean and spread differ (class SDs: aligned 4.5, over 1.3, under 2.4). `generate_confidence_schedule` rejection-samples until the block mean is within ±0.5 of target and r is in [.88, .92]. Keep these targets unless the user changes the design.
+- Schedules are exact-count (`build_block_schedule`): half the trials are conflicts, `round(n x .80)` are aid-correct, errors are split across conflict and non-conflict trials, then shuffled. Do not switch back to per-trial Bernoulli draws.
+- The participant-facing wording stays neutral: never tell participants that confidence may be miscalibrated, or which block is over- or underconfident.
+- The 48-row allocation cycle (`COUNTERBALANCE_TABLE`) crosses all 24 orders of the four aided blocks with 2 key mappings. Participant 1 is row 1, and participant `p` uses row `((p - 1) % 48) + 1`. Each 4-row run is a Latin square of block positions with 2 standard and 2 flipped key mappings. Keep it deterministic and unshuffled. Use `counterbalance_allocation_for_participant` as the source of truth.
+- Single-block aided runs reuse the participant's newest CALIBRATION DOMS summary from `output/`.
+- `--pilot` (`run_atclab(pilot = TRUE)`) runs 40 calibration trials and 20 per aided block, still exact-count. Files carry a `_PILOT_` tag. Pilot and real calibrations are never mixed, and `collate_data.R` skips pilot files unless `--include-pilot` is given.
+
+# Response Timing
+
+- The native response-timing path (`python/response_timing.py`, `ptb_queue_flip_v1`) is inherited unchanged from `pygame_atclab`. Do not alter its semantics. Keep the timing tests in `tests/test_response_timing.py` green.
+
+# Provenance
+
+- This repository was forked from `pygame_atclab@main` (`13a79529bb69`). The first commit (`c1d451b`) is that source, imported unchanged. Historical analyses, data, source archives and validation records belong to `pygame_atclab`. Do not recreate them here, and do not edit the original repository.
+- Future source bundles must be built from this repository's current source, with a distinct release name and a manifest recording the source revision, any uncommitted changes and the timing convention.

@@ -6,6 +6,7 @@ import os
 import argparse
 import time
 import glob
+import itertools
 from response_timing import AUDIT_FIELDS, FlashResponses, PsychtoolboxKeyboard, TimingError
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any
@@ -56,155 +57,203 @@ GUIDE_COLOR       = (255, 255, 0)     # pure yellow, super bright
 DOMS_THRESHOLD_NM = 5.0  # global fixed threshold
 DOMS_EPS_NM = 1e-6       # small buffer to avoid 5nm exactly
 
+# ---------------- Experiment design: aid confidence -----------------------
+#
+# Calibration (unaided DOMS-gap staircase targeting 80%) is followed by four
+# aided blocks. The aid is 80% accurate in every aided block; the blocks differ
+# only in the trial-wise confidence the aid displays:
+#   AID_NOCONF  - no confidence information (masked bar, "##%")
+#   AID_ALIGNED - confidence mean 80% (matches the aid's true accuracy)
+#   AID_OVER    - confidence mean 95% (overconfident)
+#   AID_UNDER   - confidence mean 65% (underconfident)
+# In every confidence block, confidence correlates ~.90 with aid correctness.
+
+CALIBRATION_N_TRIALS = 300
+AIDED_BLOCK_N_TRIALS = 375
+AID_ACCURACY = 0.80
+
+# --pilot shortens the session for end-to-end checks (schedules stay exact).
+PILOT_CALIBRATION_N_TRIALS = 40
+PILOT_AIDED_BLOCK_N_TRIALS = 20
+PILOT_CALIB_EXCLUDE_FIRST = 10
+PILOT_CALIB_SUMMARY_LAST_N = 20
+PILOT_FILE_TAG = "PILOT"
+
+CONFIDENCE_TARGET_R = 0.90       # point-biserial r(confidence, aid correct)
+CONFIDENCE_R_TOLERANCE = 0.02    # accepted block-realised r: target +/- tolerance
+CONFIDENCE_MEAN_TOLERANCE = 0.5  # accepted block-realised mean: target +/- tolerance
+CONFIDENCE_MIN = 50              # displayed confidence range (integer %)
+CONFIDENCE_MAX = 99
+
+# Per-condition generating settings. "sd" is the within-class SD of confidence
+# (same for aid-correct and aid-incorrect trials). The correct/incorrect gap is
+# derived from sd, the aid accuracy and CONFIDENCE_TARGET_R so that r ~= .90
+# while values stay inside [CONFIDENCE_MIN, CONFIDENCE_MAX]; see
+# confidence_class_means().
+CONFIDENCE_CONDITIONS = {
+    "none":    {"shown": False, "target_mean": None, "sd": None},
+    "aligned": {"shown": True,  "target_mean": 80.0, "sd": 4.5},
+    "over":    {"shown": True,  "target_mean": 95.0, "sd": 1.3},
+    "under":   {"shown": True,  "target_mean": 65.0, "sd": 2.4},
+}
+
+MAIN_BLOCK_NAMES = ("AID_NOCONF", "AID_ALIGNED", "AID_OVER", "AID_UNDER")
+CONFIDENCE_CONDITION_BY_BLOCK = {
+    "AID_NOCONF": "none",
+    "AID_ALIGNED": "aligned",
+    "AID_OVER": "over",
+    "AID_UNDER": "under",
+}
+
+# ---------------- Counterbalancing ----------------------------------------
+#
+# Full factorial: 24 orders of the four aided blocks x 2 key mappings = 48 rows.
+# Orders are arranged as six consecutive 4-row Latin squares (left cosets of the
+# Klein four-group, which acts regularly on the four conditions), so every
+# consecutive set of 4 participants is position-balanced. Key mappings alternate
+# within the first 24 rows and reverse in the second 24, so each order is used
+# once with each mapping.
+
+COUNTERBALANCE_CYCLE_N = 48
+_KLEIN_FOUR = ((0, 1, 2, 3), (1, 0, 3, 2), (2, 3, 0, 1), (3, 2, 1, 0))
+
+
+def build_condition_orders():
+    orders = []
+    seen = set()
+    for perm in itertools.permutations(range(len(MAIN_BLOCK_NAMES))):
+        if perm in seen:
+            continue
+        for h in _KLEIN_FOUR:
+            coset_member = tuple(h[p] for p in perm)
+            seen.add(coset_member)
+            orders.append(tuple(MAIN_BLOCK_NAMES[i] for i in coset_member))
+    return tuple(orders)
+
+
+CONDITION_ORDERS = build_condition_orders()
+
+
+def build_counterbalance_table():
+    rows = []
+    n_orders = len(CONDITION_ORDERS)
+    for i in range(COUNTERBALANCE_CYCLE_N):
+        rows.append({
+            "counterbalance_row": i + 1,
+            "condition_order_idx": (i % n_orders) + 1,
+            "key_flip": bool(((i // n_orders) + i) % 2),
+        })
+    return tuple(rows)
+
+
+COUNTERBALANCE_TABLE = build_counterbalance_table()
+if len(CONDITION_ORDERS) != 24 or len(set(CONDITION_ORDERS)) != 24:
+    raise RuntimeError("Expected 24 distinct condition orders.")
+
+
+def counterbalance_allocation_for_participant(participant_id: int) -> Dict[str, Any]:
+    """Return the counterbalance row (1-based ids) and block order for a participant."""
+    pid = int(participant_id)
+    row = dict(COUNTERBALANCE_TABLE[(pid - 1) % COUNTERBALANCE_CYCLE_N])
+    order = CONDITION_ORDERS[row["condition_order_idx"] - 1]
+    row["block_order"] = order
+    row["block_order_str"] = "|".join(order)
+    return row
+
+
 # ---------------- Block definitions --------------------------------------
 
+def _aided_block(name: str) -> Dict[str, Any]:
+    return dict(
+        name=name,
+        N_TRIALS=AIDED_BLOCK_N_TRIALS,
+        AUTOMATION_ON=True,
+        AUTOMATION_ACC=AID_ACCURACY,
+        CONFIDENCE_CONDITION=CONFIDENCE_CONDITION_BY_BLOCK[name],
+        STAIRCASE_ON=False,                # staircase off
+        TARGET_ACC=0.80,                   # not used (staircase off), but harmless
+        TRIAL_FEEDBACK_ON=True,
+        FIXATION_ON=True,
+        ENABLE_POSTBLOCK_QUESTIONS=True,
+        SHOW_BLOCK_FEEDBACK=True,
+        RESET_STAIRCASE=False,             # not used (staircase off), but harmless
+        DRT_ON=False,
+    )
+
+
 BLOCKS = [
-    # dict(
-    #     name="TRAINING",
-    #     N_TRIALS=1,
-    #     AUTOMATION_ON=False,               # automation off
-    #     AUTOMATION_ACC=1.0,                # not used (automation off), but harmless
-    #     STAIRCASE_ON=True,                 # staircase on
-    #     TARGET_ACC=0.80,                   # target accuracy for adaptive staircase
-    #     TRIAL_FEEDBACK_ON=True,
-    #     FIXATION_ON=True,
-    #     ENABLE_POSTBLOCK_QUESTIONS=False,
-    #     SHOW_BLOCK_FEEDBACK=True,
-    #     RESET_STAIRCASE=True,              # per-block reset
-    #     DRT_ON=False,
-    # ),
     dict(
         name="CALIBRATION",
-        N_TRIALS=300,
+        N_TRIALS=CALIBRATION_N_TRIALS,
         AUTOMATION_ON=False,               # automation off
         AUTOMATION_ACC=1.0,                # not used (automation off), but harmless
+        CONFIDENCE_CONDITION=None,
         STAIRCASE_ON=True,                 # staircase on
         TARGET_ACC=0.80,                   # target accuracy for adaptive staircase
         TRIAL_FEEDBACK_ON=True,
         FIXATION_ON=True,
         ENABLE_POSTBLOCK_QUESTIONS=False,
         SHOW_BLOCK_FEEDBACK=True,
-        RESET_STAIRCASE=True,              # if False, keep adapting across training->calibration 
+        RESET_STAIRCASE=True,
         DRT_ON=False,
     ),
-    dict(
-        name="MANUAL",
-        N_TRIALS=500,
-        AUTOMATION_ON=False,               # automation off
-        AUTOMATION_ACC=1.0,                # not used (automation off), but harmless
-        STAIRCASE_ON=False,                # staircase off
-        TARGET_ACC=0.80,                   # not used (staircase off), but harmless
-        TRIAL_FEEDBACK_ON=True,
-        FIXATION_ON=True,
-        ENABLE_POSTBLOCK_QUESTIONS=False,
-        SHOW_BLOCK_FEEDBACK=True,
-        RESET_STAIRCASE=False,             # not used (staircase off), but harmless  
-        DRT_ON=False,
-        MASKED_AID_BANNER_ON=True,
-    ),
-    dict(
-        name="AUTOMATION1",
-        N_TRIALS=500,
-        AUTOMATION_ON=True,                # automation on
-        AUTOMATION_ACC=0.95,               # high reliability block
-        STAIRCASE_ON=False,                # staircase off
-        TARGET_ACC=0.80,                   # not used (staircase off), but harmless
-        TRIAL_FEEDBACK_ON=True,
-        FIXATION_ON=True,
-        ENABLE_POSTBLOCK_QUESTIONS=True,
-        SHOW_BLOCK_FEEDBACK=True,
-        RESET_STAIRCASE=False,             # not used (staircase off), but harmless  
-        DRT_ON=False,
-    ),
-    dict(
-        name="AUTOMATION2",
-        N_TRIALS=500,
-        AUTOMATION_ON=True,                # automation on
-        AUTOMATION_ACC=0.65,               # low reliability block
-        STAIRCASE_ON=False,                # staircase off
-        TARGET_ACC=0.80,                   # not used (staircase off), but harmless
-        TRIAL_FEEDBACK_ON=True,
-        FIXATION_ON=True,
-        ENABLE_POSTBLOCK_QUESTIONS=True,
-        SHOW_BLOCK_FEEDBACK=True,
-        RESET_STAIRCASE=False,             # not used (staircase off), but harmless         
-        DRT_ON=False,
-    ),
+    *[_aided_block(name) for name in MAIN_BLOCK_NAMES],
 ]
 
 # ---------------- Block instructions -------------------------------------
+
+_AID_INTRO_SLIDE = {
+    "title": "AUTOMATION BLOCK",
+    "body": (
+        "You will be provided with an automated decision aid to assist you with this task. "
+        "The automation will recommend a classification (either conflict or non-conflict) for each aircraft pair. "
+        "The recommended classification will be presented at the top of the display. "
+        "If the aid shows 'CONFLICT', this means that the automation recommends you classify that aircraft pair as a conflict. "
+        "If it shows 'NON-CONF', this means that the automation recommends you classify the aircraft pair as a non-conflict."
+    ),
+}
+
+_AID_RESPONSIBILITY_SLIDE = {
+    "title": "",
+    "body": (
+        "The automation is not perfect, and it will sometimes make incorrect recommendations. "
+        "In the event that the automation makes an incorrect recommendation, it is essential that you perform the correct action. "
+        "Remember that deciding whether a pair is a conflict or non-conflict is your responsibility."
+    ),
+}
+
+_CONFIDENCE_SHOWN_SLIDE = {
+    "title": "",
+    "body": (
+        "In this block, the automation will also show how confident it is that its recommendation is correct. "
+        "The bar below the recommendation is filled according to the automation's confidence, "
+        "from 50% (an empty bar: a guess) to 100% (a full bar: certain). "
+        "The number beside the bar shows the same confidence value."
+    ),
+}
+
+_CONFIDENCE_HIDDEN_SLIDE = {
+    "title": "",
+    "body": (
+        "In this block, the automation will not show how confident it is. "
+        "The bar below the recommendation will stay empty and display '##%'. You should ignore it."
+    ),
+}
 
 BLOCK_INSTRUCTIONS = {
     "CALIBRATION": [
         {
             "title": "MANUAL BLOCK",
             "body": (
-                "You will now begin your first block of trials."
+                "You will now begin your first block of trials. "
+                "In this block there is no decision aid: you will make every judgement on your own."
             ),
         },
     ],
-
-    "MANUAL": [
-        {
-            "title": "MANUAL BLOCK",
-            "body": (
-                "In this block, there is no special information shown at the top of the display.\n"
-                "There is simply a string '########', which you should ignore."
-            ),
-        },
-    ],
-
-    "AUTOMATION1": [
-        {
-            "title": "AUTOMATION BLOCK",
-            "body": (
-                "You will be provided with an automated decision aid to assist you with this task. "
-                "The automation will recommend a classification (either conflict or non-conflict) for each aircraft pair. "
-                "The recommended classification will be presented at the top of the display. "
-                "If the aid shows 'CONFLICT', this means that the automation recommends you classify that aircraft pair as a conflict. "
-                "If it shows 'NON-CONF', this means that the automation recommends you classify the aircraft pair as a non-conflict."
-            ),
-        },
-        {
-            "title": "",
-            "body": (
-                "In the next block, although the automation is highly reliable, it is not perfect, and automation advice errors are unlikely but still possible."
-            ),
-        },
-        {
-            "title": "",
-            "body": (
-                "In the event that the automation makes an incorrect recommendation, it is essential that you perform the correct action. "
-                "Remember that deciding whether a pair is a conflict or non-conflict is your responsibility."
-            ),
-        },
-    ],
-
-    "AUTOMATION2": [
-        {
-            "title": "AUTOMATION BLOCK",
-            "body": (
-                "You will be provided with an automated decision aid to assist you with this task. "
-                "The automation will recommend a classification (either conflict or non-conflict) for each aircraft pair. "
-                "The recommended classification will be presented at the top of the display. "
-                "If the aid shows 'CONFLICT', this means that the automation recommends you classify that aircraft pair as a conflict. "
-                "If it shows 'NON-CONF', this means that the automation recommends you classify the aircraft pair as a non-conflict."
-            ),
-        },
-        {
-            "title": "",
-            "body": (
-                "In the next block, although the automation is reasonably reliable, it is not perfect, and automation advice errors may be relatively common."
-            ),
-        },
-        {
-            "title": "",
-            "body": (
-                "In the event that the automation makes an incorrect recommendation, it is essential that you perform the correct action. "
-                "Remember that deciding whether a pair is a conflict or non-conflict is your responsibility."
-            ),
-        },
-    ],
+    "AID_NOCONF": [_AID_INTRO_SLIDE, _CONFIDENCE_HIDDEN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
+    "AID_ALIGNED": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
+    "AID_OVER": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
+    "AID_UNDER": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
 }
 
 
@@ -238,6 +287,19 @@ AUTOMATION_ACC = 0.90         # P(aid is correct), e.g., 0.90
 AUTOMATION_DELAY_SEC = 0.0    # seconds after trial onset before it appears
 # Show/hide the automation label inside each aircraft info box
 AUTOMATION_IN_INFOBOX = False
+
+# Confidence display condition for the current block (None = no aid / no bar).
+CONFIDENCE_CONDITION: Optional[str] = None
+
+# Confidence bar appearance (base px; scaled with ui() at draw time)
+CONF_BAR_WIDTH_BASE = 200
+CONF_BAR_HEIGHT_BASE = 14
+CONF_BAR_GAP_BASE = 10          # vertical gap below the aid label
+CONF_BAR_LABEL_GAP_BASE = 12    # horizontal gap between label/bar/number
+CONF_BAR_OUTLINE_COLOR = (230, 230, 230)
+CONF_BAR_FILL_COLOR = (190, 190, 190)
+CONF_BAR_TRACK_COLOR = (45, 45, 45)
+CONF_BAR_MASKED_TEXT = "##%"
 
 # ---------------- Masked aid banner (for MANUAL blocks) ------------------
 
@@ -547,7 +609,10 @@ class TrialSpec:
     auto_fail_prop: Optional[float] = None
     auto_delay: Optional[float] = None
     context_id: Optional[int] = None
-    
+    # Aid confidence (integer %, None when not shown) and the block's condition
+    aid_confidence: Optional[int] = None
+    confidence_condition: Optional[str] = None
+
     # Staircase diagnostics
     stair_gap_nm: Optional[float] = None
     stair_step_nm: Optional[float] = None
@@ -568,6 +633,9 @@ ALL_RESULT_FIELDS = [
     # identifiers
     "participant_id", "run_timestamp", "block", "block_idx", "trial_idx",
 
+    # counterbalancing / session
+    "counterbalance_row", "condition_order_idx", "block_order", "pilot",
+
     # key mappings
     "key_conflict",
     "key_nonconf",
@@ -586,6 +654,10 @@ ALL_RESULT_FIELDS = [
     # automation
     "automation", "aid_label", "aid_correct", "auto_fail", 
     "aid_accuracy_setting", "auto_fail_prop", "aid_onset_s", "aid_onset_ms",
+
+    # aid confidence
+    "confidence_condition", "aid_confidence", "aid_confidence_shown",
+    "conf_target_mean", "conf_target_r", "followed_aid",
 
     # PM
     "is_PM", "PM_prop",
@@ -772,43 +844,16 @@ def get_block_display_title(block_name: str) -> str:
   
 def counterbalanced_block_ordering(participant_id: int):
     """
-    Cycle through the 6 permutations of (MANUAL, AUTOMATION1, AUTOMATION2).
-
-    participant_id:
-      1 -> permutation 1
-      2 -> permutation 2
-      ...
-      6 -> permutation 6
-      7 -> permutation 1 again
-      etc.
+    Return (block order, 1-based condition_order_idx) for a participant, read
+    from COUNTERBALANCE_TABLE (24 orders x 2 key mappings, 48-participant cycle).
     """
-    perms = [
-        ("MANUAL",     "AUTOMATION1", "AUTOMATION2"),
-        ("MANUAL",     "AUTOMATION2", "AUTOMATION1"),
-        ("AUTOMATION1","MANUAL",      "AUTOMATION2"),
-        ("AUTOMATION1","AUTOMATION2", "MANUAL"),
-        ("AUTOMATION2","MANUAL",      "AUTOMATION1"),
-        ("AUTOMATION2","AUTOMATION1", "MANUAL"),
-    ]
-    idx = (int(participant_id) - 1) % 6
-    return perms[idx], (idx + 1)  # also return 1-based order id for logging
-  
-  
-def counterbalanced_key_mapping(participant_id: int):
-    """
-    Flip every 6 participants:
-      1-6:  D=CONFLICT, J=NON-CONFLICT
-      7-12: J=CONFLICT, D=NON-CONFLICT
-      13-18: D=CONFLICT, J=NON-CONFLICT
-      ...
+    alloc = counterbalance_allocation_for_participant(participant_id)
+    return alloc["block_order"], alloc["condition_order_idx"]
 
-    Equivalent: floor((pid-1)/6) toggles swap status.
-    """
-    pid = int(participant_id)
-    block6_idx = (pid - 1) // 6          # 0 for 1-6, 1 for 7-12, 2 for 13-18, ...
-    swapped = (block6_idx % 2) == 1      # swap on odd blocks of 6
 
-    if not swapped:
+def key_mapping_for_flip(key_flip: bool) -> Dict[str, Any]:
+    """D=CONFLICT / J=NON-CONFLICT unless key_flip is True."""
+    if not key_flip:
         return {
             "conflict_key": pygame.K_d,
             "nonconflict_key": pygame.K_j,
@@ -816,14 +861,19 @@ def counterbalanced_key_mapping(participant_id: int):
             "nonconflict_label": "J",
             "swapped": False,
         }
-    else:
-        return {
-            "conflict_key": pygame.K_j,
-            "nonconflict_key": pygame.K_d,
-            "conflict_label": "J",
-            "nonconflict_label": "D",
-            "swapped": True,
-        }
+    return {
+        "conflict_key": pygame.K_j,
+        "nonconflict_key": pygame.K_d,
+        "conflict_label": "J",
+        "nonconflict_label": "D",
+        "swapped": True,
+    }
+
+
+def counterbalanced_key_mapping(participant_id: int) -> Dict[str, Any]:
+    """Key mapping from the participant's COUNTERBALANCE_TABLE row."""
+    alloc = counterbalance_allocation_for_participant(participant_id)
+    return key_mapping_for_flip(bool(alloc["key_flip"]))
 
 
 def apply_block_settings(block: Dict[str, Any]):
@@ -832,6 +882,7 @@ def apply_block_settings(block: Dict[str, Any]):
     This keeps the rest of the code unchanged (it reads globals).
     """
     global AUTOMATION_ON, AUTOMATION_ACC, AUTOMATION_DELAY_SEC
+    global CONFIDENCE_CONDITION
     global STAIRCASE_ON, TARGET_ACC
     global TRIAL_FEEDBACK_ON
     global FIXATION_ON
@@ -845,6 +896,12 @@ def apply_block_settings(block: Dict[str, Any]):
         AUTOMATION_ACC = float(block["AUTOMATION_ACC"])
     if "AUTOMATION_DELAY_SEC" in block:
         AUTOMATION_DELAY_SEC = float(block["AUTOMATION_DELAY_SEC"])
+
+    # Confidence display condition (None outside aided blocks)
+    cond = block.get("CONFIDENCE_CONDITION", None)
+    if cond is not None and cond not in CONFIDENCE_CONDITIONS:
+        raise ValueError(f"Unknown CONFIDENCE_CONDITION {cond!r} in block {block.get('name')!r}")
+    CONFIDENCE_CONDITION = cond
 
     # Masked aid banner (drawing-only; does not affect automation logic)
     if "MASKED_AID_BANNER_ON" in block:
@@ -892,6 +949,192 @@ def make_automation_label(is_conflict: bool,
     return true_label if (random.random() < acc) else wrong_label
 
 
+def automation_label_for(is_conflict: bool, aid_correct: bool) -> str:
+    """Aid label for a scheduled trial: the true class if aid_correct, else the other class."""
+    true_label = "CONFLICT" if is_conflict else "NON-CONF"
+    wrong_label = "NON-CONF" if is_conflict else "CONFLICT"
+    return true_label if bool(aid_correct) else wrong_label
+
+
+def _round_half_up(x: float) -> int:
+    return int(math.floor(float(x) + 0.5))
+
+
+def _round_half_random(x: float, rng) -> int:
+    lo = math.floor(x)
+    frac = x - lo
+    if abs(frac - 0.5) < 1e-12:
+        return int(lo + (1 if rng.random() < 0.5 else 0))
+    return int(lo + (1 if frac > 0.5 else 0))
+
+
+def confidence_class_means(target_mean: float, sd: float,
+                           aid_acc: float = AID_ACCURACY,
+                           r: float = CONFIDENCE_TARGET_R) -> tuple:
+    """
+    Class means of displayed confidence for aid-correct and aid-incorrect trials.
+
+    With aid accuracy p (q = 1 - p), a common within-class SD `sd`, and a gap d
+    between the class means, the point-biserial correlation between confidence
+    and aid correctness is r = d*sqrt(pq) / sqrt(sd^2 + pq*d^2), so
+        d = sd * r / sqrt(pq * (1 - r^2)).
+    The class means are placed so the overall mean equals target_mean:
+        M_correct = target_mean + q*d,   M_incorrect = target_mean - p*d.
+    Returns (M_correct, M_incorrect, d).
+    """
+    p = float(aid_acc)
+    q = 1.0 - p
+    if not (0.0 < p < 1.0):
+        raise ValueError("aid_acc must be strictly between 0 and 1 for a confidence schedule")
+    d = float(sd) * float(r) / math.sqrt(p * q * (1.0 - float(r) ** 2))
+    return float(target_mean) + q * d, float(target_mean) - p * d, d
+
+
+def confidence_schedule_stats(confidences: List[Optional[float]],
+                              aid_correct: List[bool]) -> Dict[str, Any]:
+    """Realised block statistics for a confidence schedule (shown trials only)."""
+    pairs = [(float(c), 1.0 if a else 0.0) for c, a in zip(confidences, aid_correct) if c is not None]
+    n = len(pairs)
+    out: Dict[str, Any] = {
+        "n": n, "mean": float("nan"), "sd": float("nan"), "r": float("nan"),
+        "mean_correct": float("nan"), "mean_incorrect": float("nan"),
+        "min": float("nan"), "max": float("nan"),
+    }
+    if n == 0:
+        return out
+    xs = [c for c, _ in pairs]
+    ys = [a for _, a in pairs]
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    sxy = sum((x - mx) * (y - my) for x, y in pairs)
+    out["mean"] = mx
+    out["sd"] = math.sqrt(sxx / (n - 1)) if n > 1 else float("nan")
+    out["r"] = sxy / math.sqrt(sxx * syy) if sxx > 0 and syy > 0 else float("nan")
+    corr = [x for x, y in pairs if y == 1.0]
+    inc = [x for x, y in pairs if y == 0.0]
+    out["mean_correct"] = sum(corr) / len(corr) if corr else float("nan")
+    out["mean_incorrect"] = sum(inc) / len(inc) if inc else float("nan")
+    out["min"] = min(xs)
+    out["max"] = max(xs)
+    return out
+
+
+def generate_confidence_schedule(aid_correct: List[bool], condition: Optional[str],
+                                 rng=None, max_attempts: int = 5000) -> List[Optional[int]]:
+    """
+    Trial-wise integer confidence (CONFIDENCE_MIN..CONFIDENCE_MAX) for a block's
+    aid-correctness schedule, or all None when the condition shows no confidence.
+
+    Values are drawn per class (aid correct / incorrect) from a normal with the
+    class mean from confidence_class_means() and the condition's SD; each class's
+    draws are standardised so the class mean and SD are exact before clipping and
+    rounding. Draws are rejected until the block's own values have
+    mean = target +/- CONFIDENCE_MEAN_TOLERANCE and
+    r = CONFIDENCE_TARGET_R +/- CONFIDENCE_R_TOLERANCE.
+    """
+    if rng is None:
+        rng = random
+    flags = [bool(a) for a in aid_correct]
+    n = len(flags)
+    if condition is None:
+        return [None] * n
+    if condition not in CONFIDENCE_CONDITIONS:
+        raise ValueError(f"Unknown confidence condition {condition!r}")
+    spec = CONFIDENCE_CONDITIONS[condition]
+    if not spec["shown"]:
+        return [None] * n
+
+    n_correct = sum(flags)
+    n_incorrect = n - n_correct
+    if n_correct == 0 or n_incorrect == 0:
+        raise ValueError("A confidence schedule needs both aid-correct and aid-incorrect trials.")
+
+    target_mean = float(spec["target_mean"])
+    sd = float(spec["sd"])
+    m_correct, m_incorrect, _ = confidence_class_means(target_mean, sd, aid_acc=n_correct / n)
+
+    def _class_draws(k: int, mu: float) -> List[float]:
+        z = [rng.gauss(0.0, 1.0) for _ in range(k)]
+        if k >= 2:
+            zm = sum(z) / k
+            zs = math.sqrt(sum((v - zm) ** 2 for v in z) / k)
+            z = [(v - zm) / zs for v in z] if zs > 0 else [0.0] * k
+        else:
+            z = [0.0] * k
+        return [mu + sd * v for v in z]
+
+    for _ in range(int(max_attempts)):
+        draws_c = iter(_class_draws(n_correct, m_correct))
+        draws_i = iter(_class_draws(n_incorrect, m_incorrect))
+        values = []
+        for flag in flags:
+            raw = next(draws_c) if flag else next(draws_i)
+            values.append(int(clamp(_round_half_up(raw), CONFIDENCE_MIN, CONFIDENCE_MAX)))
+        stats = confidence_schedule_stats(values, flags)
+        if (abs(stats["mean"] - target_mean) <= CONFIDENCE_MEAN_TOLERANCE
+                and abs(stats["r"] - CONFIDENCE_TARGET_R) <= CONFIDENCE_R_TOLERANCE):
+            return values
+
+    raise RuntimeError(
+        f"Could not generate a confidence schedule for condition {condition!r} "
+        f"within {max_attempts} attempts (n={n}, n_correct={n_correct})."
+    )
+
+
+def build_block_schedule(n_trials: int, *, automation_on: bool,
+                         aid_acc: float = AID_ACCURACY,
+                         confidence_condition: Optional[str] = None,
+                         rng=None) -> List[Dict[str, Any]]:
+    """
+    Pre-build a shuffled, exact-count schedule for one block.
+
+    - Conflict vs non-conflict: exactly half each (odd n: the extra trial's class is random).
+    - Aid correctness (aided blocks): exactly round(n * aid_acc) correct trials,
+      with aid errors split across conflict/non-conflict in proportion to class size.
+    - Aid confidence: generate_confidence_schedule() for the block's condition.
+    Returns a list of dicts with keys is_conflict_target, aid_correct, aid_confidence.
+    """
+    if rng is None:
+        rng = random
+    n = int(n_trials)
+    if n <= 0:
+        return []
+    n_conf = n // 2 + (1 if (n % 2 == 1 and rng.random() < 0.5) else 0)
+    n_non = n - n_conf
+
+    if not automation_on:
+        flags = [True] * n_conf + [False] * n_non
+        rng.shuffle(flags)
+        return [{"is_conflict_target": c, "aid_correct": None, "aid_confidence": None} for c in flags]
+
+    n_correct = _round_half_up(n * float(aid_acc))
+    n_incorrect = n - n_correct
+    inc_conf = _round_half_random(n_incorrect * n_conf / n, rng)
+    inc_conf = max(0, min(inc_conf, n_conf, n_incorrect))
+    inc_non = n_incorrect - inc_conf
+    if inc_non > n_non:
+        inc_conf += inc_non - n_non
+        inc_non = n_non
+
+    trials = (
+        [{"is_conflict_target": True, "aid_correct": True}] * (n_conf - inc_conf)
+        + [{"is_conflict_target": True, "aid_correct": False}] * inc_conf
+        + [{"is_conflict_target": False, "aid_correct": True}] * (n_non - inc_non)
+        + [{"is_conflict_target": False, "aid_correct": False}] * inc_non
+    )
+    trials = [dict(t) for t in trials]
+    rng.shuffle(trials)
+
+    confidences = generate_confidence_schedule(
+        [t["aid_correct"] for t in trials], confidence_condition, rng=rng
+    )
+    for t, c in zip(trials, confidences):
+        t["aid_confidence"] = c
+    return trials
+
+
 def sample_drt_flash_interval() -> float:
     """
     Draw a jittered inter-flash interval.
@@ -912,7 +1155,8 @@ def sample_drt_flash_interval() -> float:
 def load_latest_calibration_doms_params(
     results_dir: str = RESULTS_DIR,
     *,
-    participant_tag: str
+    participant_tag: str,
+    pilot: bool = False,
 ) -> Optional[Dict[str, float]]:
     """
     Select the newest CALIBRATION DOMS summary for this participant.
@@ -927,6 +1171,9 @@ def load_latest_calibration_doms_params(
     pt = str(participant_tag).strip()
     pattern = os.path.join(results_dir, f"results_{pt}_*_CALIBRATION_DOMS_SUMMARY.csv")
     paths = glob.glob(pattern)
+    # Pilot and real sessions never borrow each other's calibration.
+    pilot_marker = f"_{PILOT_FILE_TAG}_"
+    paths = [p for p in paths if (pilot_marker in os.path.basename(p)) == bool(pilot)]
 
     if not paths:
         return None
@@ -1255,10 +1502,18 @@ def build_atc_trial(
     used_callsigns: Optional[set] = None,
     pm_prop: float = 0.0,
     staircase: Optional[DomGapStaircase] = None,
+    is_conflict_target: Optional[bool] = None,
+    aid_correct: Optional[bool] = None,
+    aid_confidence: Optional[int] = None,
+    confidence_condition: Optional[str] = None,
 ) -> TrialSpec:
     """
     Sample ONE trial on demand, using the same math as the R generator.
-    Balance constraints (conflict/nonconflict, OOP) are done as 50:50 random draws per trial.
+
+    Conflict status and aid correctness come from the block schedule when
+    is_conflict_target / aid_correct are given (see build_block_schedule());
+    otherwise they fall back to 50:50 and P(aid correct)=AUTOMATION_ACC draws.
+    OOP is a 50:50 random draw per trial.
     """
     y_dim = x_dim * aspect_ratio
     cx = 0.5 * x_dim
@@ -1268,8 +1523,11 @@ def build_atc_trial(
     pm_prop = max(0.0, min(1.0, float(pm_prop)))
     is_PM = (random.random() < pm_prop) if pm_prop > 0 else False
 
-    # 50:50 draw for conflict vs nonconflict (instead of half/half across block)
-    is_conflict_target = (random.random() < 0.5)
+    # Conflict vs nonconflict: scheduled (exact half/half per block) when provided,
+    # otherwise a 50:50 draw.
+    if is_conflict_target is None:
+        is_conflict_target = (random.random() < 0.5)
+    is_conflict_target = bool(is_conflict_target)
 
     # --- Optional staircase override of doms ---
     low_lo, low_hi = float(doms_low_bounds[0]), float(doms_low_bounds[1])
@@ -1326,7 +1584,10 @@ def build_atc_trial(
     auto_fail = None
     
     if AUTOMATION_ON:
-        automation = make_automation_label(is_conflict, acc=AUTOMATION_ACC)
+        if aid_correct is None:
+            automation = make_automation_label(is_conflict, acc=AUTOMATION_ACC)
+        else:
+            automation = automation_label_for(is_conflict, bool(aid_correct))
         auto_delay = AUTOMATION_DELAY_SEC
         auto_fail_prop = 1 - AUTOMATION_ACC
         true_lbl = "CONFLICT" if is_conflict else "NON-CONF"
@@ -1541,8 +1802,10 @@ def build_atc_trial(
         automation=automation,
         auto_delay=auto_delay,
         auto_fail_prop=auto_fail_prop,
-        auto_fail=auto_fail, 
-        
+        auto_fail=auto_fail,
+        aid_confidence=(int(aid_confidence) if (AUTOMATION_ON and aid_confidence is not None) else None),
+        confidence_condition=(confidence_condition if AUTOMATION_ON else None),
+
         stair_gap_nm=stair_gap_nm,
         stair_step_nm=stair_step_nm,
         doms_mu_low=mu_low,
@@ -1927,16 +2190,85 @@ def draw_info_box(screen, font, callsign, speed_text, top_left,
     return box_rect
 
 
+def confidence_display_state(trial: Optional["TrialSpec"] = None,
+                             condition: Optional[str] = None) -> Dict[str, Any]:
+    """
+    What the confidence row should show for a trial under a block condition:
+      {"draw": bool, "masked": bool, "confidence": Optional[int]}
+    No row is drawn outside aided blocks (condition None).
+    """
+    cond = condition if condition is not None else (
+        getattr(trial, "confidence_condition", None) if trial is not None else None
+    )
+    if cond is None or cond not in CONFIDENCE_CONDITIONS:
+        return {"draw": False, "masked": False, "confidence": None}
+    if not CONFIDENCE_CONDITIONS[cond]["shown"]:
+        return {"draw": True, "masked": True, "confidence": None}
+    conf = getattr(trial, "aid_confidence", None) if trial is not None else None
+    if conf is None:
+        return {"draw": True, "masked": True, "confidence": None}
+    return {"draw": True, "masked": False, "confidence": int(conf)}
+
+
+def draw_confidence_bar(screen, font, *, center_x: int, top: int,
+                        confidence: Optional[float] = None, masked: bool = False,
+                        scale=None, fg=TEXT_COLOR) -> pygame.Rect:
+    """
+    Draw one row: 'CONFIDENCE' [bar filled from 50% to 100%] '87%'.
+    masked=True draws the empty outline with '##%'. The bar is centred on
+    center_x; returns the bounding rect of the whole row.
+    """
+    if scale is None:
+        scale = ui
+    bar_w = max(40, scale(CONF_BAR_WIDTH_BASE))
+    bar_h = max(6, scale(CONF_BAR_HEIGHT_BASE))
+    gap = max(4, scale(CONF_BAR_LABEL_GAP_BASE))
+    outline_w = max(1, scale(2))
+
+    row_h = max(bar_h, font.get_linesize())
+    row_cy = int(top + row_h / 2)
+
+    bar_rect = pygame.Rect(0, 0, bar_w, bar_h)
+    bar_rect.center = (int(center_x), row_cy)
+
+    label_surf = font.render("CONFIDENCE", True, fg)
+    label_rect = label_surf.get_rect(midright=(bar_rect.left - gap, row_cy))
+
+    if masked or confidence is None:
+        value_text = CONF_BAR_MASKED_TEXT
+        frac = 0.0
+    else:
+        value = float(clamp(float(confidence), 50.0, 100.0))
+        value_text = f"{int(round(float(confidence)))}%"
+        frac = (value - 50.0) / 50.0
+    value_surf = font.render(value_text, True, fg)
+    value_rect = value_surf.get_rect(midleft=(bar_rect.right + gap, row_cy))
+
+    # Solid track so route lines never show through the empty part of the bar.
+    pygame.draw.rect(screen, CONF_BAR_TRACK_COLOR, bar_rect)
+    if frac > 0:
+        fill_rect = pygame.Rect(bar_rect.left, bar_rect.top, int(round(bar_w * frac)), bar_h)
+        pygame.draw.rect(screen, CONF_BAR_FILL_COLOR, fill_rect)
+    pygame.draw.rect(screen, CONF_BAR_OUTLINE_COLOR, bar_rect, outline_w)
+    screen.blit(label_surf, label_rect)
+    screen.blit(value_surf, value_rect)
+
+    return label_rect.union(bar_rect).union(value_rect)
+
+
 def draw_aid_banner_top_center(screen,
                               small_font,
                               big_font,
                               label: str,
                               y: int = 14,
-                              fg=TEXT_COLOR):
+                              fg=TEXT_COLOR,
+                              confidence_state: Optional[Dict[str, Any]] = None):
     """
     Draw centered banner at top:
       small:  'Aid judges:'
       large:  CONFLICT / NON-CONF
+      row:    'CONFIDENCE' [bar] '87%'   (only when confidence_state["draw"])
+    Returns the bottom y of the last drawn element.
     """
 
     # ----- Line 1: small text -----
@@ -1960,7 +2292,22 @@ def draw_aid_banner_top_center(screen,
     )
     screen.blit(surf2, rect2)
 
-    return rect2.bottom
+    bottom = rect2.bottom
+
+    # ----- Line 3: confidence bar + number -----
+    if confidence_state and confidence_state.get("draw"):
+        row = draw_confidence_bar(
+            screen,
+            small_font,
+            center_x=SCREEN_WIDTH // 2,
+            top=rect2.bottom + ui(CONF_BAR_GAP_BASE),
+            confidence=confidence_state.get("confidence"),
+            masked=bool(confidence_state.get("masked")),
+            fg=fg,
+        )
+        bottom = row.bottom
+
+    return bottom
 
 
 def draw_blank_radar(screen, trial: TrialSpec, cx: float, cy: float, border_color=None):
@@ -2036,9 +2383,13 @@ def draw_trial_frame_state(
     drt_flash_on: bool = False,
     show_automation: bool = True,
     show_masked_banner: bool = False,
+    confidence_condition: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Draw one static trial frame without running event loops or writing outputs.
+
+    confidence_condition overrides trial.confidence_condition for the
+    confidence row under the aid label (None = use the trial's own value).
 
     This mirrors the live stimulus drawing path in run_trial() closely enough for
     screenshot capture while keeping the experiment runtime behavior untouched.
@@ -2248,6 +2599,7 @@ def draw_trial_frame_state(
             big_font=aid_font,
             label=str(trial.automation),
             y=ui(20),
+            confidence_state=confidence_display_state(trial, confidence_condition),
         )
     elif show_masked_banner:
         aid_bottom = draw_aid_banner_top_center(
@@ -2393,11 +2745,18 @@ def block_tag(order_index_1based: int) -> str:
 
 
 def make_base_name(args: argparse.Namespace, run_ts: str) -> str:
-    """Base name used in filenames (trial csv base if provided; else timestamp)."""
+    """
+    Base name used in filenames (trial csv base if provided; else timestamp).
+    --pilot appends a PILOT tag, e.g. results_p999_20270301_101500_PILOT_b01_CALIBRATION.csv.
+    """
     trial_csv_path = getattr(args, "trial_csv", None)
     if trial_csv_path:
-        return os.path.splitext(os.path.basename(trial_csv_path))[0]
-    return str(run_ts)
+        base = os.path.splitext(os.path.basename(trial_csv_path))[0]
+    else:
+        base = str(run_ts)
+    if bool(getattr(args, "pilot", False)):
+        base = f"{base}_{PILOT_FILE_TAG}"
+    return base
 
 
 # ------------------------- Questionnaire screens ------------------------
@@ -2876,9 +3235,9 @@ def get_postblock_slider_items(block_name: str):
     """
     name = str(block_name).strip().upper()
 
-    if name in ("CALIBRATION", "MANUAL"):
+    if name == "CALIBRATION":
         return SLIDER_ITEMS_MANUAL
-    if name in ("AUTOMATION1", "AUTOMATION2"):
+    if name in MAIN_BLOCK_NAMES:
         return SLIDER_ITEMS_AUTOMATION
     return []
 
@@ -3764,13 +4123,14 @@ def draw_response_frame(screen, font, info_font, trial, trial_idx, total_trials,
 
     # --- Aid banner (top-centre) ---
     if AUTOMATION_ON and (trial.automation is not None) and (elapsed >= auto_delay):
-        # Normal AUTOMATION blocks (unchanged)
+        # Aided blocks: label plus confidence row (bar + number, or masked)
         draw_aid_banner_top_center(
             screen,
             small_font=aid_label_font,
             big_font=aid_font,
             label=str(trial.automation),
-            y=ui(20)
+            y=ui(20),
+            confidence_state=confidence_display_state(trial),
         )
 
     elif MASKED_AID_BANNER_ON:
@@ -3901,7 +4261,8 @@ def run_trial(screen, clock, font, info_font, feedback_font,
                 small_font=aid_label_font,
                 big_font=aid_font,
                 label=str(trial.automation),
-                y=ui(20)
+                y=ui(20),
+                confidence_state=confidence_display_state(trial),
             )
 
             pygame.display.flip()
@@ -4153,7 +4514,24 @@ def run_trial(screen, clock, font, info_font, feedback_font,
             if trial.auto_fail_prop is not None
             else (1.0 - float(AUTOMATION_ACC))
         )
-    
+        # followed_aid: 1 = ongoing response matched the aid's label, 0 = the other
+        # ongoing response, blank = timeout / PM / no response.
+        aid_resp = "conflict" if str(trial.automation).upper() == "CONFLICT" else "nonconflict"
+        if response in ("conflict", "nonconflict"):
+            result["followed_aid"] = int(response == aid_resp)
+
+    # Aid confidence (condition logged on every aided trial; value only when shown)
+    cond = getattr(trial, "confidence_condition", None)
+    if trial.automation is not None and cond is not None:
+        cond_spec = CONFIDENCE_CONDITIONS.get(cond, {})
+        shown = bool(cond_spec.get("shown", False))
+        result["confidence_condition"] = cond
+        result["aid_confidence_shown"] = int(shown)
+        if shown and trial.aid_confidence is not None:
+            result["aid_confidence"] = int(trial.aid_confidence)
+            result["conf_target_mean"] = cond_spec.get("target_mean")
+            result["conf_target_r"] = CONFIDENCE_TARGET_R
+
     # Context
     if trial.context_id is not None:
         result["context_id"] = int(trial.context_id)
@@ -4199,9 +4577,13 @@ class ATCLabApp:
         self.key_pm_label: str = ""
         self.postblock_slider_responses: List[Dict[str, Any]] = []
         self.all_postblock_slider_responses: List[Dict[str, Any]] = []
+        self.pilot: bool = bool(getattr(args, "pilot", False))
+        self.counterbalance: Optional[Dict[str, Any]] = None
+        self.confidence_summaries: List[Dict[str, Any]] = []
+        self.block_schedule: List[Dict[str, Any]] = []
 
         # pygame.init() already called in main(), but calling again is harmless
-        pygame.display.set_caption("ATC Lab")
+        pygame.display.set_caption("ATC Lab - Aid Confidence")
 
         if fullscreen:
             flags = pygame.FULLSCREEN | pygame.DOUBLEBUF
@@ -4384,30 +4766,26 @@ class ATCLabApp:
             return [found]
 
         calibration = self._find_block("CALIBRATION")
-        manual = self._find_block("MANUAL")
-        auto1 = self._find_block("AUTOMATION1")
-        auto2 = self._find_block("AUTOMATION2")
-
-        missing = [name for name, block in [
-            ("CALIBRATION", calibration),
-            ("MANUAL", manual),
-            ("AUTOMATION1", auto1),
-            ("AUTOMATION2", auto2),
-        ] if block is None]
+        aided = {name: self._find_block(name) for name in MAIN_BLOCK_NAMES}
+        missing = [name for name, block in [("CALIBRATION", calibration), *aided.items()] if block is None]
         if missing:
             raise SystemExit(f"[BLOCKS] Missing block(s) in BLOCKS: {', '.join(missing)}")
 
-        order_names, order_id = counterbalanced_block_ordering(self.participant_id)
-        name_to_block = {
-            "MANUAL": manual,
-            "AUTOMATION1": auto1,
-            "AUTOMATION2": auto2,
-        }
-        print(f"[CB-BLOCKS] participant_id={self.participant_id} => ordering #{order_id}: {order_names}")
-        return [calibration] + [name_to_block[name] for name in order_names]
+        alloc = self._counterbalance_allocation()
+        order_names = alloc["block_order"]
+        print(
+            f"[CB-BLOCKS] participant_id={self.participant_id} => counterbalance row "
+            f"{alloc['counterbalance_row']}, order #{alloc['condition_order_idx']}: {order_names}"
+        )
+        return [calibration] + [aided[name] for name in order_names]
+
+    def _counterbalance_allocation(self) -> Dict[str, Any]:
+        if self.counterbalance is None:
+            self.counterbalance = counterbalance_allocation_for_participant(self.participant_id)
+        return self.counterbalance
 
     def _set_key_mapping(self):
-        mapping = counterbalanced_key_mapping(self.participant_id)
+        mapping = key_mapping_for_flip(bool(self._counterbalance_allocation()["key_flip"]))
 
         global KEY_CONFLICT, KEY_NONCONFLICT
         KEY_CONFLICT = mapping["conflict_key"]
@@ -4432,7 +4810,7 @@ class ATCLabApp:
             "doms_sd_high": None,
         }
 
-        if str(block_name).upper() not in ("MANUAL", "AUTOMATION1", "AUTOMATION2"):
+        if str(block_name).upper() not in MAIN_BLOCK_NAMES:
             return params
 
         calib = dict(self.calib_doms_params) if self.calib_doms_params else None
@@ -4440,6 +4818,7 @@ class ATCLabApp:
             calib = load_latest_calibration_doms_params(
                 results_dir=RESULTS_DIR,
                 participant_tag=self.participant_tag,
+                pilot=self.pilot,
             )
             if calib is not None:
                 print(f"[{block_name}] Loaded CALIBRATION DOMS params from disk:", calib)
@@ -4458,6 +4837,11 @@ class ATCLabApp:
         result["key_conflict"] = self.key_conflict_label
         result["key_nonconf"] = self.key_nonconf_label
         result["key_pm"] = self.key_pm_label if self.has_pm_design else ""
+        alloc = self.counterbalance or {}
+        result["counterbalance_row"] = alloc.get("counterbalance_row", "")
+        result["condition_order_idx"] = alloc.get("condition_order_idx", "")
+        result["block_order"] = alloc.get("block_order_str", "")
+        result["pilot"] = int(self.pilot)
 
     def _update_staircase_from_result(self, trial: TrialSpec, result: Dict[str, Any]):
         if not self.staircase.on or bool(getattr(trial, "is_PM", False)):
@@ -4488,9 +4872,26 @@ class ATCLabApp:
         self._reset_block_buffers()
 
     def _summary_exclusion_trials(self, block_name: str) -> int:
-        if str(block_name).upper() in ("MANUAL", "AUTOMATION1", "AUTOMATION2"):
+        if str(block_name).upper() in MAIN_BLOCK_NAMES:
             return 0
-        return int(STAIRCASE_BURNIN) if bool(STAIRCASE_ON) else 0
+        if not bool(STAIRCASE_ON):
+            return 0
+        return int(PILOT_CALIB_EXCLUDE_FIRST) if self.pilot else int(STAIRCASE_BURNIN)
+
+    def _summary_last_n(self, block_name: str) -> Optional[int]:
+        if str(block_name).upper() != "CALIBRATION":
+            return None
+        return int(PILOT_CALIB_SUMMARY_LAST_N) if self.pilot else int(CALIB_SUMMARY_LAST_N)
+
+    def _block_n_trials(self, block: Dict[str, Any]) -> int:
+        """Trials for a block; --pilot shortens calibration and aided blocks."""
+        name = str(block.get("name", "")).upper()
+        if self.pilot:
+            if name == "CALIBRATION":
+                return int(PILOT_CALIBRATION_N_TRIALS)
+            if name in MAIN_BLOCK_NAMES:
+                return int(PILOT_AIDED_BLOCK_N_TRIALS)
+        return int(block.get("N_TRIALS", N_TRIALS))
 
     def _cache_calibration_doms_params(self, block_name: str):
         if str(block_name).upper() != "CALIBRATION":
@@ -4783,10 +5184,10 @@ class ATCLabApp:
 
     def compute_final_performance_score(self) -> float:
         """
-        Overall accuracy across MANUAL, AUTOMATION1, and AUTOMATION2 blocks only.
+        Overall accuracy across the four aided blocks only.
         Timeouts and missing responses count as incorrect.
         """
-        score_blocks = {"MANUAL", "AUTOMATION1", "AUTOMATION2"}
+        score_blocks = set(MAIN_BLOCK_NAMES)
 
         rows = [
             r for r in self.all_results
@@ -4897,7 +5298,22 @@ class ATCLabApp:
             f"mu_high={params['mu_high_start']:.3f}, sd_high={sd_high_label}"
         )
 
+        # Exact-count schedule: conflict balance, aid correctness and confidence.
+        self.block_schedule = build_block_schedule(
+            total_trials,
+            automation_on=bool(AUTOMATION_ON),
+            aid_acc=float(AUTOMATION_ACC),
+            confidence_condition=CONFIDENCE_CONDITION if AUTOMATION_ON else None,
+        )
+        if AUTOMATION_ON:
+            n_aid_correct = sum(1 for t in self.block_schedule if t["aid_correct"])
+            print(
+                f"[{block_name}] Schedule: {n_aid_correct}/{total_trials} aid-correct; "
+                f"confidence condition={CONFIDENCE_CONDITION}"
+            )
+
         for i in range(total_trials):
+            planned = self.block_schedule[i]
             trial = build_atc_trial(
                 x_dim=SCREEN_WIDTH,
                 aspect_ratio=SCREEN_HEIGHT / SCREEN_WIDTH,
@@ -4918,6 +5334,10 @@ class ATCLabApp:
                 used_callsigns=self.used_callsigns,
                 pm_prop=self.args.pm_prop,
                 staircase=self.staircase,
+                is_conflict_target=planned["is_conflict_target"],
+                aid_correct=planned["aid_correct"],
+                aid_confidence=planned["aid_confidence"],
+                confidence_condition=CONFIDENCE_CONDITION,
             )
  
             res = run_trial(
@@ -4944,6 +5364,87 @@ class ATCLabApp:
 
             self.results.append(res)
             self._update_staircase_from_result(trial, res)
+
+    def compute_confidence_summary(self, *, block_name: str, block_order: int) -> Optional[Dict[str, Any]]:
+        """Planned (whole schedule) and realised (completed trials) confidence statistics."""
+        cond = CONFIDENCE_CONDITION
+        if not AUTOMATION_ON or cond is None:
+            return None
+        spec = CONFIDENCE_CONDITIONS[cond]
+        sched = list(self.block_schedule or [])
+        planned = confidence_schedule_stats(
+            [t["aid_confidence"] for t in sched],
+            [bool(t["aid_correct"]) for t in sched],
+        )
+
+        def _num(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+
+        done_conf, done_correct = [], []
+        n_followed = n_followed_den = 0
+        for r in self.results:
+            ac = r.get("aid_correct", "")
+            if ac in ("", None):
+                continue
+            c = _num(r.get("aid_confidence", ""))
+            if c is not None:
+                done_conf.append(c)
+                done_correct.append(int(ac) == 1)
+            fa = r.get("followed_aid", "")
+            if fa not in ("", None):
+                n_followed_den += 1
+                n_followed += int(fa)
+        realised = confidence_schedule_stats(done_conf, done_correct)
+        n_aid_correct = sum(1 for t in sched if t["aid_correct"])
+
+        def _r(v, nd=4):
+            return "" if (v is None or (isinstance(v, float) and math.isnan(v))) else round(float(v), nd)
+
+        return {
+            "participant_id": self._participant_value(),
+            "run_timestamp": self.run_ts,
+            "block": block_name,
+            "block_idx": int(block_order),
+            "confidence_condition": cond,
+            "confidence_shown": int(bool(spec["shown"])),
+            "n_trials_planned": len(sched),
+            "n_trials_completed": len(self.results),
+            "aid_accuracy_setting": AUTOMATION_ACC,
+            "aid_correct_planned_prop": _r(n_aid_correct / len(sched)) if sched else "",
+            "conf_target_mean": "" if spec["target_mean"] is None else spec["target_mean"],
+            "conf_target_r": CONFIDENCE_TARGET_R if spec["shown"] else "",
+            "conf_class_sd_setting": "" if spec["sd"] is None else spec["sd"],
+            "planned_mean": _r(planned["mean"]),
+            "planned_r": _r(planned["r"]),
+            "planned_mean_correct": _r(planned["mean_correct"]),
+            "planned_mean_incorrect": _r(planned["mean_incorrect"]),
+            "planned_min": _r(planned["min"], 0),
+            "planned_max": _r(planned["max"], 0),
+            "realised_n": realised["n"],
+            "realised_mean": _r(realised["mean"]),
+            "realised_r": _r(realised["r"]),
+            "realised_mean_correct": _r(realised["mean_correct"]),
+            "realised_mean_incorrect": _r(realised["mean_incorrect"]),
+            "followed_aid_prop": _r(n_followed / n_followed_den) if n_followed_den else "",
+            "counterbalance_row": (self.counterbalance or {}).get("counterbalance_row", ""),
+            "pilot": int(self.pilot),
+        }
+
+    def save_confidence_summary_csv(self, *, block_order: int, block_name: str) -> Optional[str]:
+        row = self.compute_confidence_summary(block_name=block_name, block_order=block_order)
+        if row is None:
+            return None
+        self._ensure_results_dir()
+        out_path = self._build_block_output_path(
+            block_order=block_order, block_name=block_name, suffix="_CONFIDENCE_SUMMARY"
+        )
+        self._write_csv_rows(out_path=out_path, fieldnames=list(row.keys()), rows=[row])
+        self.confidence_summaries.append(row)
+        print(f"Confidence summary saved to: {out_path}")
+        return out_path
 
     def save_results_csv(self, *, block_order: int, block_name: str):
         if not getattr(self, "results", None):
@@ -5116,7 +5617,7 @@ class ATCLabApp:
         for loop_idx, (b_idx, block) in enumerate(blocks_to_run):
             is_last_block = (loop_idx == len(blocks_to_run) - 1)
             name = str(block.get("name", f"BLOCK{b_idx+1}"))
-            n_trials = int(block.get("N_TRIALS", N_TRIALS))
+            n_trials = self._block_n_trials(block)
             self.show_instructions()
             bi = self.show_block_instructions(name)
             if isinstance(bi, dict) and bi.get("quit"):
@@ -5132,10 +5633,10 @@ class ATCLabApp:
             self.run_trials(n_trials=n_trials, block_name=name, block_idx=presented_order)
             self.save_results_csv(block_order=presented_order, block_name=name)
             self.all_results.extend([dict(r) for r in self.results])
-            summary_last_n = CALIB_SUMMARY_LAST_N if str(name).upper() == "CALIBRATION" else None
+            self.save_confidence_summary_csv(block_order=presented_order, block_name=name)
             self.doms_stats = self.compute_doms_summary(
                 exclude_first_trials=self._summary_exclusion_trials(name),
-                summary_last_n=summary_last_n,
+                summary_last_n=self._summary_last_n(name),
             )
             self.save_doms_summary_csv(block_order=presented_order, block_name=name)
             self._cache_calibration_doms_params(name)
@@ -5160,7 +5661,7 @@ class ATCLabApp:
             if did_show_fb:
                 continue
 
-            if str(name).upper() not in ("MANUAL", "AUTOMATION1", "AUTOMATION2"):
+            if str(name).upper() not in MAIN_BLOCK_NAMES:
                 done = run_endblock_screen(self.screen, self.clock, self.font, name)
                 if isinstance(done, dict) and done.get("quit"):
                     pygame.quit()
@@ -5194,8 +5695,16 @@ def parse_args():
         "--block",
         type=str,
         default=None,
-        help="Run only a single block by name (TRAINING/CALIBRATION/MANUAL/AUTOMATION1/AUTOMATION2)."
+        help="Run only a single block by name (CALIBRATION/AID_NOCONF/AID_ALIGNED/AID_OVER/AID_UNDER). "
              "Example: --block CALIBRATION (leading '-' tolerated: --block -calibration)."
+    )
+    parser.add_argument(
+        "--pilot",
+        action="store_true",
+        default=False,
+        help=(f"Short pilot session: {PILOT_CALIBRATION_N_TRIALS} calibration trials and "
+              f"{PILOT_AIDED_BLOCK_N_TRIALS} trials per aided block; output files are tagged "
+              f"_{PILOT_FILE_TAG}_ and pilot/real calibrations are never mixed."),
     )
     parser.add_argument("--fullscreen", action="store_true", default=True,
                     help="Run in fullscreen at the display's native resolution.")
@@ -5226,6 +5735,8 @@ def main():
 
     print(f"[DISPLAY] {SCREEN_WIDTH}x{SCREEN_HEIGHT} UI_SCALE={UI_SCALE:.3f} GEOM_SCALE={GEOM_SCALE:.3f}")
     print(f"[CLI] AUTOMATION_ON={AUTOMATION_ON} AUTOMATION_ACC={AUTOMATION_ACC} AUTOMATION_DELAY_SEC={AUTOMATION_DELAY_SEC}")
+    if bool(getattr(args, "pilot", False)):
+        print(f"[CLI] PILOT session: calibration={PILOT_CALIBRATION_N_TRIALS}, aided blocks={PILOT_AIDED_BLOCK_N_TRIALS} trials")
 
     if args.seed is not None:
         random.seed(args.seed)
