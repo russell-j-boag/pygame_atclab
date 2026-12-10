@@ -65,7 +65,10 @@ writes `_b00_ALL`, `_b00_POSTBLOCK_ALL` and `_b00_POSTBLOCK_SLIDERS_ALL` files.
 New trial columns: `counterbalance_row`, `condition_order_idx`, `block_order`,
 `pilot`, `confidence_condition`, `aid_confidence` (shown value; blank when not
 shown), `aid_confidence_shown`, `conf_target_mean`, `conf_target_r`,
-`followed_aid` (1/0 on aided trials with a conflict/non-conflict response).
+`followed_aid` (1/0 on aided trials with a conflict/non-conflict response),
+and display timing: `display_sync`, `display_refresh_hz`, `n_late_flips`,
+`max_flip_interval_s`. Each launch also writes `..._DISPLAY_CHECK.csv` (the
+vsync verification result).
 
 Collate with:
 
@@ -73,17 +76,38 @@ Collate with:
 Rscript collate_data.R [input_dir] [output_dir] [--include-pilot]
 ```
 
-This writes `data_aid_confidence_all.csv`, `data_aid_confidence.csv` (reduced),
-`data_aid_confidence_postblock_all.csv`, `data_aid_confidence_sliders_all.csv` and
-`data_aid_confidence_summary.csv`. Pilot files are skipped unless
-`--include-pilot` is given.
+This writes `data_aid_confidence_all.csv`, `data_aid_confidence.csv` (reduced,
+with a contiguous per-participant `global_trial`),
+`data_aid_confidence_postblock_all.csv`, `data_aid_confidence_sliders_all.csv`,
+`data_aid_confidence_summary.csv` and `data_aid_confidence_display_checks.csv`.
+Timing columns are copied verbatim, so nothing is lost to rounding. Pilot files are
+skipped unless `--include-pilot` is given.
+
+Check and prepare the collated data for analysis:
+
+```sh
+Rscript tests/validate_collated_data.R data            # data contract (exit 1 on failure)
+python analysis/prepare_dmc_trials.py --data data      # frozen DMC2 snapshot (trials/participants/manifest)
+Rscript analysis/check_dmc_input.R <snapshot dir>      # DMC-side input checks
+Rscript analysis/check_linear_models.R data            # RT200/timeout rules + base-R model fit check
+```
 
 Example stimulus frames for each condition:
 `python python/capture_atclab_stimulus_screenshots.py --overwrite`.
 
 ## Response timing
 
-Unchanged from `pygame_atclab`: `rt_timing_version = ptb_queue_flip_v1`, which
+**Validation checklist for each collection PC: [TIMING_VALIDATION.md](TIMING_VALIDATION.md).**
+
+The display is a single vsync-locked fullscreen (`SCALED`) window. At launch,
+90 flips are timed on the PTB clock, and the task stops with
+`[DISPLAY TIMING ERROR]` unless they lock to the refresh (`--allow-no-vsync` /
+`allow_no_vsync = TRUE` is for development only). Under verified vsync, the
+response loop is paced by the flip itself, not by `clock.tick`.
+`python python/check_display_timing.py` renders real trial frames for 10 s and
+reports PASS/FAIL.
+
+The response timing contract is unchanged from `pygame_atclab`: `rt_timing_version = ptb_queue_flip_v1`, which
 requires `psychtoolbox==3.0.22.2` in `r-pygame`. RT is the native key-down
 timestamp minus the post-flip onset timestamp. Pre-onset presses are ignored,
 and the first valid response is kept. Timing-audit columns (`rt_timing_version`,
@@ -98,9 +122,16 @@ PYTHON_BIN=~/Library/r-miniconda-arm64/envs/r-pygame/bin/python
 "$PYTHON_BIN" python/check_response_timing.py
 ```
 
-The tests cover schedules, confidence statistics, counterbalancing, pilot mode,
-and a full simulated pilot session followed by R collation (in temporary
-directories). Run the native timing check on every collection computer. On
+The tests cover:
+
+- schedules, confidence statistics, counterbalancing and pilot mode;
+- vsync verification and flip statistics;
+- a full simulated pilot session followed by R collation;
+- the validator, DMC and linear-model chain (`tests/test_validation_pipeline.py`).
+
+All of them run in temporary directories with the SDL dummy driver.
+`python tests/simulate_sessions.py` runs three full-length simulated
+participants with injected timing edge cases through the whole chain. Run the native timing check on every collection computer. On
 macOS, grant Input Monitoring access to Terminal or R/RStudio first.
 
 ## Provenance

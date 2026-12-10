@@ -8,6 +8,8 @@ import time
 import glob
 import itertools
 from response_timing import AUDIT_FIELDS, FlashResponses, PsychtoolboxKeyboard, TimingError
+from display_timing import (DISPLAY_CHECK_FIELDS, DISPLAY_TRIAL_FIELDS, DisplayInfo, DisplayTimingError,
+                            FlipStats, create_task_display, display_check_row)
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any
 import warnings
@@ -20,6 +22,8 @@ warnings.filterwarnings(
 # ---------------- Output directory ---------------------------------------
 
 RESULTS_DIR = "output"
+# Set once by ATCLabApp from display_timing.create_task_display (vsync verification).
+DISPLAY_INFO: Optional["DisplayInfo"] = None
 
 # ---------------- Display parameters -------------------------------------
 
@@ -643,6 +647,9 @@ ALL_RESULT_FIELDS = [
     
     # Native response timing audit (optional in historical files)
     *AUDIT_FIELDS,
+
+    # Display sync (vsync verification) and per-trial flip diagnostics
+    *DISPLAY_TRIAL_FIELDS,
 
     # task vars
     "stimulus", "is_conflict", "response", "rt_s", "rt_ms", "correct", "outcome", "feedback",
@@ -4169,6 +4176,25 @@ def response_keymap(has_pm_design=False):
     return mapping
 
 
+def _response_frame_period_s() -> float:
+    info = DISPLAY_INFO
+    return info.frame_period_s(FPS) if info is not None else 1.0 / FPS
+
+
+def _pace_response_frame(clock):
+    """Vsync-verified displays are paced by flip() blocking to the refresh;
+    otherwise (dummy driver / override) cap the loop at the task FPS."""
+    info = DISPLAY_INFO
+    if info is None or not info.flip_paced:
+        clock.tick(FPS)
+
+
+def _display_trial_fields(flip_record: Dict[str, Any]) -> Dict[str, Any]:
+    info = DISPLAY_INFO
+    base = info.trial_fields() if info is not None else {"display_sync": "", "display_refresh_hz": ""}
+    return {**base, **flip_record}
+
+
 def _trial_quit_requested():
     # Retain the task's Option/Alt+Q shortcut and ignored window-close button.
     return any(is_hard_quit_event(e) for e in pygame.event.get())
@@ -4282,6 +4308,8 @@ def run_trial(screen, clock, font, info_font, feedback_font,
                             0.0, auto_delay, False, aid_label_font, aid_font)
         pygame.display.flip()
         responses.mark_onset(timing.now(), trial.deadline)
+        flip_stats = FlipStats(_response_frame_period_s())
+        flip_stats.add(responses.onset_s)
         next_flash_s = responses.onset_s + sample_drt_flash_interval() if drt_enabled else None
         flash_on = False
         flash_off_s = None
@@ -4302,7 +4330,7 @@ def run_trial(screen, clock, font, info_font, feedback_font,
             if responses.response is not None:
                 break
 
-            clock.tick(FPS)
+            _pace_response_frame(clock)
             now_s = timing.now()
             new_flash = drt_enabled and not flash_on and now_s >= next_flash_s
             if new_flash:
@@ -4315,13 +4343,16 @@ def run_trial(screen, clock, font, info_font, feedback_font,
                                 now_s - responses.onset_s, auto_delay, flash_on,
                                 aid_label_font, aid_font)
             pygame.display.flip()
+            flip_s = timing.now()
+            flip_stats.add(flip_s)
             if new_flash:
-                visible_s = timing.now()
+                visible_s = flip_s
                 flashes.add_flash(visible_s)
                 flash_off_s = visible_s + FLASH_DURATION
 
         timing_record = responses.result()
         flash_record = flashes.export(responses.onset_s)
+        flip_record = flip_stats.result()
 
     # Native acquisition is stopped before feedback/questions or other waits.
     response = None if timing_record["response"] == "TIMEOUT" else timing_record["response"]
@@ -4465,6 +4496,7 @@ def run_trial(screen, clock, font, info_font, feedback_font,
         "aid_onset_ms": round((trial.auto_delay or 0.0) * 1000, 0),
         **flash_record,
         **{k: "" if timing_record[k] is None else timing_record[k] for k in AUDIT_FIELDS},
+        **_display_trial_fields(flip_record),
         "intertrial_q_shown": int(intertrial_shown),
         "intertrial_q_resp": "" if intertrial_resp is None else intertrial_resp,
         "stair_update_idx": "" if trial.stair_update_idx is None else int(trial.stair_update_idx),
@@ -4585,19 +4617,20 @@ class ATCLabApp:
         # pygame.init() already called in main(), but calling again is harmless
         pygame.display.set_caption("ATC Lab - Aid Confidence")
 
-        if fullscreen:
-            flags = pygame.FULLSCREEN | pygame.DOUBLEBUF
-            # IMPORTANT on macOS: (0,0) lets SDL choose the true fullscreen backbuffer size
-            self.screen = pygame.display.set_mode((0, 0), flags, vsync=1)
+        # One vsync-locked SCALED window (fullscreen at the desktop size), verified with
+        # the PTB clock; raises DisplayTimingError unless --allow-no-vsync was given.
+        global DISPLAY_INFO
+        self.screen, self.display_info = create_task_display(
+            fullscreen=bool(fullscreen),
+            windowed_size=(SCREEN_WIDTH, SCREEN_HEIGHT),
+            allow_no_vsync=bool(getattr(args, "allow_no_vsync", False)),
+            clock_fn=None if timing is None else timing.now,
+        )
+        DISPLAY_INFO = self.display_info
+        # Recompute UI scaling from the REAL surface size.
+        configure_scaling_from_surface(self.screen)
+        print(f"[DISPLAY] {SCREEN_WIDTH}x{SCREEN_HEIGHT} UI_SCALE={UI_SCALE:.3f} GEOM_SCALE={GEOM_SCALE:.3f}")
 
-            # Now that the display exists, recompute UI scaling from the REAL surface size
-            configure_scaling_from_surface(self.screen)
-
-            print(f"[DISPLAY] {SCREEN_WIDTH}x{SCREEN_HEIGHT} UI_SCALE={UI_SCALE:.3f} GEOM_SCALE={GEOM_SCALE:.3f}")
-        else:
-            flags = pygame.DOUBLEBUF
-            self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), flags, vsync=1)
-            
         self.clock = pygame.time.Clock()
 
         script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -4627,6 +4660,19 @@ class ATCLabApp:
 
         # optional uniqueness
         self.used_callsigns = set()
+
+    def save_display_check_csv(self) -> str:
+        """One row per launch: results_<participant>_<ts>[_PILOT]_DISPLAY_CHECK.csv."""
+        self._ensure_results_dir()
+        info = getattr(self, "display_info", None) or DISPLAY_INFO
+        if info is None:
+            return ""
+        out_path = os.path.join(RESULTS_DIR, f"results_{self.base_with_participant()}_DISPLAY_CHECK.csv")
+        row = display_check_row(info, participant_id=self._participant_value(),
+                                run_timestamp=self.run_ts, pilot=int(self.pilot))
+        self._write_csv_rows(out_path=out_path, fieldnames=list(DISPLAY_CHECK_FIELDS), rows=[row])
+        print(f"[DISPLAY] Saved display check to {out_path}")
+        return out_path
 
     def base_with_participant(self) -> str:
         base = make_base_name(self.args, self.run_ts)
@@ -5613,6 +5659,7 @@ class ATCLabApp:
         self.participant_tag = f"p{self.participant_id:03d}"
         self._set_key_mapping()
         blocks_to_run = self._resolve_blocks_to_run()
+        self.save_display_check_csv()
 
         for loop_idx, (b_idx, block) in enumerate(blocks_to_run):
             is_last_block = (loop_idx == len(blocks_to_run) - 1)
@@ -5708,6 +5755,9 @@ def parse_args():
     )
     parser.add_argument("--fullscreen", action="store_true", default=True,
                     help="Run in fullscreen at the display's native resolution.")
+    parser.add_argument("--allow-no-vsync", dest="allow_no_vsync", action="store_true", default=False,
+                        help="DEVELOPMENT ONLY: continue if vsync-locked flips cannot be verified. "
+                             "Rows then record display_sync='unverified_override'.")
     return parser.parse_args()
 
 
@@ -5759,3 +5809,5 @@ if __name__ == "__main__":
         main()
     except TimingError as exc:
         raise SystemExit(f"[TIMING ERROR] {exc}") from exc
+    except DisplayTimingError as exc:
+        raise SystemExit(f"[DISPLAY TIMING ERROR] {exc}") from exc

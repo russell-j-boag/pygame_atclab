@@ -17,6 +17,8 @@
 # Response Timing
 
 - The native response-timing path (`python/response_timing.py`, `ptb_queue_flip_v1`) is inherited unchanged from `pygame_atclab`. Do not alter its semantics. Keep the timing tests in `tests/test_response_timing.py` green.
+- The task window comes from `python/display_timing.create_task_display`: a single `SCALED` (+`FULLSCREEN`) window with `vsync=1`, verified at launch with the PTB clock. The task stops unless the vsync lock is verified (`--allow-no-vsync` is for development only). Do not go back to `DOUBLEBUF` windows: on macOS they ignore vsync. Under verified vsync the response loop is paced by `flip()`, not `clock.tick`. Rows record `display_sync`, `display_refresh_hz`, `n_late_flips` and `max_flip_interval_s`.
+- Validation chain: `tests/simulate_sessions.py` (full simulated sessions with timing edge cases checked against ground truth) -> `collate_data.R` -> `tests/validate_collated_data.R` -> `analysis/prepare_dmc_trials.py` + `analysis/check_dmc_input.R` -> `analysis/check_linear_models.R`. The checklist for lab PCs is `TIMING_VALIDATION.md`. After changing any design constant, re-run `python analysis/export_design_tables.py`; a test fails while the exported tables are stale.
 
 # Provenance
 

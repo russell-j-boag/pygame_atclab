@@ -59,6 +59,9 @@ run_instructions <- function(atclab_script = "python/instructions.py",
 # and `automation_acc` do not change the session (each block sets its own).
 # `pilot = TRUE` runs a short session (40 calibration trials, 20 per aided
 # block) whose output files carry a _PILOT_ tag.
+# The task window is vsync-locked and verified at launch; if verification fails
+# the task stops with a [DISPLAY TIMING ERROR]. `allow_no_vsync = TRUE` is for
+# development only (rows then record display_sync = "unverified_override").
 run_atclab <- function(n_trials         = 20,
                        seed             = NULL,
                        conda_env        = "r-pygame",
@@ -72,12 +75,14 @@ run_atclab <- function(n_trials         = 20,
                        height           = NULL,
                        block            = NULL,
                        pilot            = FALSE,
+                       allow_no_vsync   = FALSE,
                        extra_args       = NULL) {
   stopifnot(file.exists(atclab_script))
   stopifnot(is.numeric(n_trials), length(n_trials) == 1, n_trials > 0)
   stopifnot(is.numeric(pm_prop), length(pm_prop) == 1, pm_prop >= 0, pm_prop <= 1)
   stopifnot(is.logical(automation_on), length(automation_on) == 1)
   stopifnot(is.logical(pilot), length(pilot) == 1)
+  stopifnot(is.logical(allow_no_vsync), length(allow_no_vsync) == 1)
   stopifnot(is.numeric(automation_acc), length(automation_acc) == 1,
             automation_acc >= 0, automation_acc <= 1)
   
@@ -96,6 +101,11 @@ run_atclab <- function(n_trials         = 20,
 
   if (isTRUE(pilot)) {
     args <- c(args, "--pilot")
+  }
+
+  if (isTRUE(allow_no_vsync)) {
+    warning("allow_no_vsync = TRUE: display timing is NOT verified (development only).")
+    args <- c(args, "--allow-no-vsync")
   }
   
   if (!is.null(seed)) {

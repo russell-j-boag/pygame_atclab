@@ -21,7 +21,14 @@ confidence_columns <- c(
 dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 timing_audit_columns <- c(
   "rt_timing_version", "rt_backend_version", "stimulus_onset_s",
-  "response_timestamp_s", "n_ignored_pre_onset_keydowns", "response_readout_delay_s"
+  "response_timestamp_s", "n_ignored_pre_onset_keydowns", "response_readout_delay_s",
+  "display_sync", "display_refresh_hz", "n_late_flips", "max_flip_interval_s"
+)
+# Extra per-trial columns needed by tests/validate_collated_data.R and the
+# analysis preparers (deadline, key mapping, run identity, RT in ms, outcome).
+analysis_columns <- c(
+  "run_timestamp", "key_conflict", "key_nonconf", "is_conflict", "rt_ms",
+  "outcome", "deadline_s", "doms_thresh_nm"
 )
 
 # Load libraries
@@ -29,6 +36,20 @@ library("dplyr")
 library("readr")
 library("stringr")
 library("purrr")
+
+# Timing columns are copied verbatim (as text). readr's writer can drop the last
+# significant digit of large PTB GetSecs timestamps (~1 ulp, up to ~1e-9 s after a
+# few weeks of uptime), which would break the exact audit
+# rt_s == response_timestamp_s - stimulus_onset_s. All other columns are parsed
+# as read_csv would guess them.
+verbatim_columns <- c(
+  "stimulus_onset_s", "response_timestamp_s", "response_readout_delay_s",
+  "rt_s", "rt_ms", "max_flip_interval_s", "flash_onsets", "flash_rts"
+)
+read_results <- function(path) {
+  raw <- read_csv(path, col_types = cols(.default = col_character()), na = c("", "NA"))
+  mutate(raw, across(-any_of(verbatim_columns), ~ parse_guess(.x, na = c("", "NA"))))
+}
 
 
 # 1) First collate all choice-RT results files ----------------------------
@@ -67,7 +88,7 @@ nrow(latest_per_participant)
 
 # Read and bind all selected files
 dat <- latest_per_participant %>%
-  mutate(data = map(path, read_csv, show_col_types = FALSE)) %>%
+  mutate(data = map(path, read_results)) %>%
   pull(data) %>%
   bind_rows()
 
@@ -82,7 +103,7 @@ write_csv(dat, file.path(output_dir, "data_aid_confidence_all.csv"))
 
 # To make the data more manageable, take a subset of relevant columns 
 dat <- latest_per_participant %>%
-  mutate(data = map(path, read_csv, show_col_types = FALSE)) %>%
+  mutate(data = map(path, read_results)) %>%
   pull(data) %>%
   bind_rows() %>%
   select(
@@ -100,8 +121,15 @@ dat <- latest_per_participant %>%
     correct,
     feedback,
     any_of(confidence_columns),
-    any_of(timing_audit_columns)
-  )
+    any_of(timing_audit_columns),
+    any_of(analysis_columns)
+  ) %>%
+  # Contiguous per-participant trial index over the whole session, in presented order.
+  arrange(participant_id, block_idx, trial_idx) %>%
+  group_by(participant_id) %>%
+  mutate(global_trial = row_number()) %>%
+  ungroup() %>%
+  relocate(global_trial, .after = trial_idx)
 
 dat <- data.frame(dat)
 
@@ -220,3 +248,25 @@ conf_summary <- if (length(summary_files) > 0L) {
   tibble()
 }
 write_csv(conf_summary, file.path(output_dir, "data_aid_confidence_summary.csv"))
+
+
+# 5) Collate per-launch display checks (vsync verification) ----------------
+# One *_DISPLAY_CHECK.csv per task launch; kept for the runs selected in step 1.
+
+display_files <- drop_pilot(list.files(
+  input_dir,
+  pattern = "^results_.*_DISPLAY_CHECK\\.csv$",
+  full.names = TRUE
+))
+display_files <- display_files[
+  basename(display_files) %in% paste0(run_prefixes, "_DISPLAY_CHECK.csv")
+]
+print(display_files)
+
+display_checks <- if (length(display_files) > 0L) {
+  bind_rows(lapply(display_files, read_csv, show_col_types = FALSE,
+                   col_types = cols(.default = col_character())))
+} else {
+  tibble()
+}
+write_csv(display_checks, file.path(output_dir, "data_aid_confidence_display_checks.csv"))
