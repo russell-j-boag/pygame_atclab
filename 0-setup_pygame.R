@@ -44,6 +44,17 @@ conda_install(
   pip = TRUE
 )
 
-## 5) Point reticulate at that env and show config
+## 5) SR Research pylink (EyeLink Python API) for the eye-tracking task.
+##    The wheel is on PyPI as sr-research-pylink; this version was tested with the
+##    task's dummy mode. The EyeLink Developers Kit (from SR Research's support
+##    site) is still needed on the lab PC for edf2asc / Data Viewer; the Mac pilot
+##    (eyetracker = "simulated") does not need pylink at all.
+conda_install(
+  envname = env_name,
+  packages = "sr-research-pylink==2.2.596.0",
+  pip = TRUE
+)
+
+## 6) Point reticulate at that env and show config
 use_condaenv(env_name, required = TRUE)
 py_config()

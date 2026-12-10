@@ -1,5 +1,5 @@
 #!/usr/bin/env Rscript
-# DMC2 input checks for an Exp 1 snapshot written by analysis/prepare_dmc_trials.py.
+# DMC2 input checks for an eye-tracking ATC snapshot written by analysis/prepare_dmc_trials.py.
 #
 # Usage: Rscript analysis/check_dmc_input.R <snapshot_dir>
 #
@@ -7,8 +7,8 @@
 # aid_reliance_2026_awrl_lba: current_trials()/read_trials() in R/inference.R
 # (manifest + sha256 integrity, observation mask, unique contiguous trials) and
 # vat_data() in R/virus_atc.R (ATC deadline/censoring/coding and per-subject
-# block structure). The VAT reliability factor (reliability_x) is replaced by
-# this study's factor: confidence_condition, constant within each block.
+# block structure, reliability_x coding: 0 on MANUAL (Aid NONE), +/-.5 on the
+# 95% / 65% aid blocks, one value per task block).
 
 suppressPackageStartupMessages(library(jsonlite))
 
@@ -50,8 +50,8 @@ for (s in unique(d$subjects)) {
       sprintf("%s trials contiguous 1..N", s))
 }
 
-# --- vat_data() (ATC branch, reliability -> confidence condition) ----------
-req <- c("subjects", "trials", "task", "task_block", "block_trial", "confidence_condition", "S", "Aid", "R",
+# --- vat_data() (ATC branch) --------------------------------------------------
+req <- c("subjects", "trials", "task", "task_block", "block_trial", "phase", "reliability_x", "S", "Aid", "R",
          "rt", "deadline", "timeout", "observe", "strength", "time", "learn")
 chk(all(req %in% names(d)), "required DMC columns present")
 chk(!anyNA(d$subjects) && all(d$task == "atc") && all(d$deadline == m$observation_policy$deadline_s),
@@ -59,22 +59,30 @@ chk(!anyNA(d$subjects) && all(d$task == "atc") && all(d$deadline == m$observatio
 chk(all(is.na(d$learn)), "learn is NA (no advice-learning signal)")
 chk(all(is.finite(d$strength)) && all(is.finite(d$time)) && all(d$time >= 0 & d$time <= 1),
     "strength finite; time in [0, 1]")
-chk(all(d$S %in% response_levels) && all(d$Aid %in% response_levels), "S and Aid in {BLACK, WHITE} (all modelled trials aided)")
+chk(all(d$S %in% response_levels) && all(d$Aid %in% c(response_levels, "NONE")), "S in {BLACK, WHITE}; Aid in {BLACK, WHITE, NONE}")
 chk(all(d$timeout | d$R %in% response_levels), "R in {BLACK, WHITE} unless timeout")
 chk(all(d$timeout | (is.finite(d$rt) & d$rt <= d$deadline)), "answered rt finite and <= deadline")
 chk(all(d$observe == (d$timeout | d$rt >= 0.2)), "observe == timeout | rt >= 0.2")
 chk(all(!d$timeout | (is.infinite(d$rt) & is.na(d$R))), "timeouts: rt == Inf and R missing (right-censored)")
-chk(all(d$confidence_condition %in% c("none", "aligned", "over", "under")), "confidence_condition in {none, aligned, over, under}")
-chk(all((d$confidence_shown == 1) == !is.na(d$aid_confidence)), "aid_confidence present iff shown")
+chk(all(d$reliability_x[d$Aid == "NONE"] == 0), "reliability_x == 0 when Aid == NONE (MANUAL)")
+chk(all(d$reliability_x[d$Aid != "NONE"] %in% c(-0.5, 0.5)), "aided reliability_x in {-0.5, 0.5}")
+chk(all((d$phase == "manual") == (d$Aid == "NONE")) &&
+      all(d$reliability_x[d$phase == "high"] == 0.5) && all(d$reliability_x[d$phase == "low"] == -0.5),
+    "phase manual/high/low matches Aid NONE and reliability_x 0/+.5/-.5")
+chk(all(is.na(d$objective_aid_correct[d$Aid == "NONE"])) &&
+      all(d$objective_aid_correct[d$Aid != "NONE"] == as.integer(d$Aid == d$S)[d$Aid != "NONE"]),
+    "objective_aid_correct NA on MANUAL, == (Aid == S) when aided")
+chk(all(d$aid_error == 0), "aid_error == 0")
 z <- m$scaling$atc$z_bounds
 for (x in split(d, d$subjects)) {
   s <- x$subjects[1]
   chk(all(x$strength >= z[1] - 1e-12) && all(x$strength <= z[2] + 1e-12), sprintf("%s strength within z bounds", s))
   chk(identical(as.integer(x$task_block), as.integer(cumsum(c(TRUE, diff(x$task_block) != 0)))),
       sprintf("%s task_block contiguous", s))
+  chk(setequal(unique(x$phase), c("manual", "high", "low")), sprintf("%s has manual, high and low blocks", s))
   for (zb in split(x, x$task_block)) {
-    chk(identical(as.integer(zb$block_trial), seq_len(nrow(zb))) && length(unique(zb$confidence_condition)) == 1,
-        sprintf("%s block %d: block_trial 1..n, one confidence condition", s, zb$task_block[1]))
+    chk(identical(as.integer(zb$block_trial), seq_len(nrow(zb))) && length(unique(zb$reliability_x)) == 1,
+        sprintf("%s block %d: block_trial 1..n, one reliability_x", s, zb$task_block[1]))
   }
 }
 

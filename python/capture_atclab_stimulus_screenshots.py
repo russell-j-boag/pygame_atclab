@@ -1,14 +1,22 @@
 """
-Render clean ATC stimulus examples for the aid-confidence study.
+Render clean ATC stimulus examples for the eye-tracking study (SDL dummy driver
+is fine; no window is needed).
 
-Writes, for conflict and non-conflict example trials:
-  - calibration frames (no aid, as in the unaided CALIBRATION block), and
-  - one aided frame per confidence condition (AID_NOCONF masked bar,
-    AID_ALIGNED / AID_OVER / AID_UNDER bar + number at a representative value).
+Writes, for conflict and non-conflict example trials (AOI-separated geometry,
+as the task generates them):
+  - CALIBRATION (no aid), MANUAL (masked aid banner), AUTOMATION1 (95% aid) and
+    AUTOMATION2 (65% aid) trial frames;
+  - with --show-aois, each trial frame again with the padded areas of interest
+    outlined (development check of the AOI geometry);
+plus the fixation frame and the three feedback frames (CORRECT / INCORRECT /
+TOO SLOW), all in the pupil-ready greyscale palette.
+
+The eye-tracking instruction slide is exported with the other slides by
+    ATC_EXPORT_INSTRUCTION_SLIDES=1 SDL_VIDEODRIVER=dummy python python/instructions.py
 
 Example:
 
-    python python/capture_atclab_stimulus_screenshots.py --overwrite
+    python python/capture_atclab_stimulus_screenshots.py --overwrite --show-aois
 """
 
 from __future__ import annotations
@@ -36,7 +44,7 @@ import pygame
 import atclab as task
 
 
-DEFAULT_OUTPUT_DIR = Path("aid_confidence_stimulus_screenshots")
+DEFAULT_OUTPUT_DIR = Path("eye_tracking_stimulus_screenshots")
 DEFAULT_RESOLUTION = "1512x982"
 DEFAULT_SEED = 20260623
 DEFAULT_PARTICIPANT = 1
@@ -52,8 +60,8 @@ MANIFEST_FIELDS = [
     "aid_state",
     "aid_label",
     "block",
-    "confidence_condition",
-    "aid_confidence",
+    "aid_accuracy_setting",
+    "show_aois",
     "participant",
     "key_conflict",
     "key_nonconf",
@@ -78,8 +86,8 @@ MANIFEST_FIELDS = [
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Render ATC aid-confidence stimulus screenshots: calibration (no aid) and "
-            "one aided frame per confidence condition, for conflict and non-conflict trials."
+            "Render ATC eye-tracking stimulus screenshots: calibration, manual (masked aid), "
+            "95% and 65% aid frames for conflict and non-conflict trials, plus fixation and feedback."
         )
     )
     parser.add_argument(
@@ -115,6 +123,11 @@ def parse_args() -> argparse.Namespace:
             "Stimulus time in seconds to render after trial onset. "
             f"Default: {DEFAULT_ELAPSED}"
         ),
+    )
+    parser.add_argument(
+        "--show-aois",
+        action="store_true",
+        help="Also write each trial frame with the padded AOIs outlined (development only).",
     )
     parser.add_argument(
         "--overwrite",
@@ -163,16 +176,19 @@ def load_fonts() -> dict:
         raise RuntimeError(f"font file not found: {font_path}")
 
     font = pygame.font.Font(str(font_path), max(14, task.ui(24)))
-    info_font = pygame.font.Font(str(font_path), max(10, task.ui(16)))
-    aid_label_font = pygame.font.Font(str(font_path), max(12, task.ui(20)))
-    aid_font = pygame.font.Font(str(font_path), max(18, task.ui(32)))
+    info_font = pygame.font.Font(str(font_path), max(10, task.ui(task.INFO_FONT_BASE)))
+    aid_label_font = pygame.font.Font(str(font_path), max(12, task.ui(task.AID_LABEL_FONT_BASE)))
+    aid_font = pygame.font.Font(str(font_path), max(18, task.ui(task.AID_FONT_BASE)))
     aid_font.set_bold(True)
+    feedback_font = pygame.font.Font(str(font_path), max(18, task.ui(36)))
+    task.configure_aoi_layout(info_font, aid_label_font, aid_font, font)
 
     return {
         "font": font,
         "info_font": info_font,
         "aid_label_font": aid_label_font,
         "aid_font": aid_font,
+        "feedback_font": feedback_font,
     }
 
 
@@ -233,57 +249,30 @@ def make_example_trial(*, conflict: bool, seed: int) -> task.TrialSpec:
     raise RuntimeError(f"could not generate a clear {label} example trial")
 
 
-def representative_confidence(condition: str):
-    """Rounded aid-correct class mean for a confidence condition (None if not shown)."""
-    spec = task.CONFIDENCE_CONDITIONS[condition]
-    if not spec["shown"]:
-        return None
-    m_correct, _, _ = task.confidence_class_means(spec["target_mean"], spec["sd"])
-    return int(round(m_correct))
-
-
-def screenshot_specs(conflict_trial: task.TrialSpec, nonconflict_trial: task.TrialSpec) -> list[dict]:
+def screenshot_specs(conflict_trial: task.TrialSpec, nonconflict_trial: task.TrialSpec,
+                     show_aois: bool = False) -> list[dict]:
     specs = []
     for stim, base_trial, label in (
         ("CONFLICT", conflict_trial, "CONFLICT"),
         ("NONCONFLICT", nonconflict_trial, "NON-CONF"),
     ):
-        specs.append({
-            "filename": f"{stim.lower()}_calibration.png",
-            "stimulus": stim,
-            "aid_state": "unaided",
-            "aid_label": "",
-            "block": "CALIBRATION",
-            "confidence_condition": "",
-            "aid_confidence": None,
-            "trial": replace(base_trial, automation=None, auto_delay=0.0,
-                             aid_confidence=None, confidence_condition=None),
-            "show_automation": False,
-            "show_masked_banner": False,
-        })
-        for block_name in task.MAIN_BLOCK_NAMES:
-            cond = task.CONFIDENCE_CONDITION_BY_BLOCK[block_name]
-            conf = representative_confidence(cond)
-            specs.append({
-                "filename": f"{stim.lower()}_{block_name.lower()}.png",
-                "stimulus": stim,
-                "aid_state": "aided",
-                "aid_label": label,
-                "block": block_name,
-                "confidence_condition": cond,
-                "aid_confidence": conf,
-                "trial": replace(
-                    base_trial,
-                    automation=label,
-                    auto_delay=0.0,
-                    auto_fail=False,
-                    auto_fail_prop=None,
-                    aid_confidence=conf,
-                    confidence_condition=cond,
-                ),
-                "show_automation": True,
-                "show_masked_banner": False,
-            })
+        for block_name in ("CALIBRATION",) + tuple(task.MAIN_BLOCK_NAMES):
+            acc = task.AID_ACCURACY_BY_BLOCK.get(block_name)
+            aided = acc is not None
+            for aois in ((False, True) if show_aois else (False,)):
+                specs.append({
+                    "filename": f"{stim.lower()}_{block_name.lower()}{'_aois' if aois else ''}.png",
+                    "stimulus": stim,
+                    "aid_state": "aided" if aided else ("masked" if block_name == "MANUAL" else "unaided"),
+                    "aid_label": label if aided else "",
+                    "block": block_name,
+                    "aid_accuracy_setting": "" if acc is None else acc,
+                    "show_aois": int(aois),
+                    "trial": replace(base_trial, automation=label if aided else None, auto_delay=0.0,
+                                     auto_fail=False if aided else None, auto_fail_prop=None),
+                    "show_automation": aided,
+                    "show_masked_banner": block_name == "MANUAL",
+                })
     return specs
 
 
@@ -305,8 +294,8 @@ def metadata_row(
         "aid_state": spec["aid_state"],
         "aid_label": spec["aid_label"],
         "block": spec["block"],
-        "confidence_condition": spec["confidence_condition"],
-        "aid_confidence": "" if spec["aid_confidence"] is None else int(spec["aid_confidence"]),
+        "aid_accuracy_setting": spec["aid_accuracy_setting"],
+        "show_aois": spec["show_aois"],
         "participant": int(participant),
         "key_conflict": key_mapping["conflict_label"],
         "key_nonconf": key_mapping["nonconflict_label"],
@@ -324,7 +313,7 @@ def metadata_row(
         "ac2_speed": round(float(trial.ac2_speed), 3),
         "callsign1": trial.callsign1,
         "callsign2": trial.callsign2,
-        "automation_correct": "" if spec["aid_state"] == "unaided" else 1,
+        "automation_correct": 1 if spec["aid_state"] == "aided" else "",
     }
 
 
@@ -343,6 +332,7 @@ def render_screens(
     seed: int,
     participant: int,
     elapsed: float,
+    show_aois: bool = False,
 ) -> list[Path]:
     task.configure_display_and_scaling(
         fullscreen=False,
@@ -360,9 +350,10 @@ def render_screens(
 
     paths = []
     rows = []
-    specs = screenshot_specs(conflict_trial, nonconflict_trial)
+    specs = screenshot_specs(conflict_trial, nonconflict_trial, show_aois=show_aois)
     for idx, spec in enumerate(specs):
         trial = spec["trial"]
+        task.SHOW_AOIS = bool(spec["show_aois"])
         task.draw_trial_frame_state(
             surface,
             fonts["font"],
@@ -394,6 +385,22 @@ def render_screens(
             )
         )
 
+    task.SHOW_AOIS = False
+
+    # Fixation and feedback frames (same disc / HUD as the trial screen).
+    hud_start = task.hud_texts(0, 200, task.DEADLINE_SEC)
+    task.draw_fixation_frame(surface, fonts["font"], hud_start)
+    for name in ("fixation.png",):
+        path = output_dir / name
+        pygame.image.save(surface, str(path))
+        paths.append(path)
+    for msg in ("CORRECT", "INCORRECT", "TOO SLOW"):
+        task.draw_feedback_frame(surface, fonts["font"], fonts["feedback_font"], msg,
+                                 hud=task.hud_texts(0, 200, 6.4 if msg != "TOO SLOW" else 0.0))
+        path = output_dir / f"feedback_{msg.lower().replace(' ', '_')}.png"
+        pygame.image.save(surface, str(path))
+        paths.append(path)
+
     manifest_path = output_dir / "manifest.csv"
     write_manifest(manifest_path, rows)
     paths.append(manifest_path)
@@ -422,6 +429,7 @@ def main() -> int:
             seed=int(args.seed),
             participant=int(args.participant),
             elapsed=float(args.elapsed),
+            show_aois=bool(args.show_aois),
         )
     except (RuntimeError, ValueError, OSError, pygame.error) as exc:
         print(f"capture_atclab_stimulus_screenshots: error: {exc}", file=sys.stderr)
@@ -429,7 +437,7 @@ def main() -> int:
     finally:
         pygame.quit()
 
-    print(f"Wrote {len(written) - 1} ATC aid-confidence stimulus screenshots to {output_dir}")
+    print(f"Wrote {len(written) - 1} ATC eye-tracking stimulus screenshots to {output_dir}")
     print(f"Manifest: {output_dir / 'manifest.csv'}")
     print(f"Participant: {args.participant}")
     print(f"Resolution: {width}x{height}")

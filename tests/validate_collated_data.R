@@ -1,15 +1,20 @@
 #!/usr/bin/env Rscript
-# Collated-data contract for Exp 1 (ATC aid confidence).
+# Collated-data contract for the ATC eye-tracking experiment (MANUAL / 95% aid /
+# 65% aid, 200-trial blocks, EyeLink).
 #
 # Usage:
 #   Rscript tests/validate_collated_data.R <data_dir> [--allow-dummy-display] [--expect-pilot]
-#                                          [--expect-participants N]
+#                                          [--allow-no-eyetracker] [--expect-participants N]
 #
-# <data_dir> is the output directory of collate_data.R (data_aid_confidence.csv,
-# data_aid_confidence_summary.csv, data_aid_confidence_display_checks.csv).
+# <data_dir> is the output directory of collate_data.R (data_eye_tracking.csv,
+# data_eye_tracking_tracker_blocks.csv, data_eye_tracking_display_checks.csv).
 # Design constants and the counterbalance table come from analysis/ (exported
 # from python/atclab.py by analysis/export_design_tables.py).
 # Prints a report; exits with status 1 if any check fails.
+#
+# Real (non-pilot) data must have et_mode == eyelink on every row and an EDF
+# that transferred for every block; --expect-pilot or --allow-no-eyetracker
+# accept the simulated / dummy / none modes (Mac pilots, simulations).
 #
 # Adaptations to this task's coding: `correct` is 1/0 and blank (NA) on
 # timeouts; `aid_correct` is 1/0; aid labels are CONFLICT / NON-CONF; the
@@ -31,11 +36,13 @@ opt_value <- function(name) {
 }
 allow_dummy <- flag("--allow-dummy-display")
 expect_pilot <- flag("--expect-pilot")
+allow_no_et <- flag("--allow-no-eyetracker")
 expect_n <- opt_value("--expect-participants")
-positional <- setdiff(argv, c("--allow-dummy-display", "--expect-pilot", "--expect-participants", expect_n))
+positional <- setdiff(argv, c("--allow-dummy-display", "--expect-pilot", "--allow-no-eyetracker",
+                              "--expect-participants", expect_n))
 if (length(positional) != 1L) {
   stop("Usage: Rscript tests/validate_collated_data.R <data_dir> [--allow-dummy-display] ",
-       "[--expect-pilot] [--expect-participants N]")
+       "[--expect-pilot] [--allow-no-eyetracker] [--expect-participants N]")
 }
 data_dir <- positional[[1L]]
 
@@ -76,21 +83,26 @@ same <- function(a, b) (is.na(a) & is.na(b)) | (!is.na(a) & !is.na(b) & a == b)
 
 # ---------------------------------------------------------------------------
 section("Files and columns")
-trials_path <- file.path(data_dir, "data_aid_confidence.csv")
-check(file.exists(trials_path), "data_aid_confidence.csv exists")
+trials_path <- file.path(data_dir, "data_eye_tracking.csv")
+check(file.exists(trials_path), "data_eye_tracking.csv exists")
 if (!file.exists(trials_path)) quit(status = 1)
 d <- read_csv(trials_path, col_types = cols(.default = col_character()), na = c("", "NA"))
 
 audit_cols <- c("rt_timing_version", "rt_backend_version", "stimulus_onset_s", "response_timestamp_s",
                 "n_ignored_pre_onset_keydowns", "response_readout_delay_s")
 display_cols <- c("display_sync", "display_refresh_hz", "n_late_flips", "max_flip_interval_s")
+aoi_parts <- c("x", "y", "w", "h", "vx", "vy")
+aoi_cols <- as.vector(outer(paste0("aoi_", tolower(design$aoi_names), "_"), aoi_parts, paste0))
+et_cols <- c("et_mode", "edf_file", "et_trialid", "et_onset_tracker_ms", "et_msg_max_send_ms",
+             "et_n_msgs_in_window", "et_clock_getsecs_s", "et_clock_tracker_ms", "et_clock_gap_ms")
+geom_cols <- c("screen_width_px", "screen_height_px", "screen_width_cm", "view_distance_cm", "px_per_deg",
+               "aoi_pad_deg", "aoi_pad_px", "aoi_rejections")
 required <- c(
   "participant_id", "run_timestamp", "block", "block_idx", "trial_idx", "global_trial",
   "stimulus", "is_conflict", "DOMS", "deadline_s", "response", "rt_s", "rt_ms", "correct",
   "outcome", "feedback", "aid_label", "aid_correct", "aid_accuracy_setting", "followed_aid",
-  "confidence_condition", "aid_confidence", "aid_confidence_shown", "conf_target_mean",
   "counterbalance_row", "condition_order_idx", "block_order", "pilot", "key_conflict", "key_nonconf",
-  audit_cols, display_cols
+  audit_cols, display_cols, et_cols, geom_cols, aoi_cols
 )
 missing <- setdiff(required, names(d))
 check(length(missing) == 0L, "all required columns present", missing)
@@ -98,10 +110,12 @@ if (length(missing)) quit(status = 1)
 check(nrow(d) > 0L, sprintf("%d trial rows", nrow(d)))
 
 for (col in c("block_idx", "trial_idx", "global_trial", "is_conflict", "DOMS", "deadline_s", "rt_s",
-              "rt_ms", "correct", "aid_correct", "aid_accuracy_setting", "followed_aid", "aid_confidence",
-              "aid_confidence_shown", "conf_target_mean", "counterbalance_row", "condition_order_idx",
+              "rt_ms", "correct", "aid_correct", "aid_accuracy_setting", "followed_aid",
+              "counterbalance_row", "condition_order_idx",
               "pilot", "stimulus_onset_s", "response_timestamp_s", "n_ignored_pre_onset_keydowns",
-              "response_readout_delay_s", "display_refresh_hz", "n_late_flips", "max_flip_interval_s")) {
+              "response_readout_delay_s", "display_refresh_hz", "n_late_flips", "max_flip_interval_s",
+              "et_onset_tracker_ms", "et_msg_max_send_ms", "et_n_msgs_in_window", "et_clock_getsecs_s",
+              "et_clock_tracker_ms", "et_clock_gap_ms", geom_cols, aoi_cols)) {
   d[[col]] <- num(d[[col]])
 }
 d$participant_id <- as.integer(d$participant_id)
@@ -109,10 +123,9 @@ d <- d %>% arrange(participant_id, block_idx, trial_idx)
 
 responses <- design$responses
 aid_map <- unlist(design$aid_labels)
-cond_by_block <- unlist(design$confidence_condition_by_block)
-cond_spec <- design$confidence_conditions
+acc_by_block <- unlist(design$aid_accuracy_by_block)
 timeout <- d$response == "TIMEOUT"
-aided <- d$block != design$calibration_block
+aided <- d$block %in% names(acc_by_block)
 answered <- !timeout
 
 # ---------------------------------------------------------------------------
@@ -135,26 +148,14 @@ check_rows(!aided | d$aid_label %in% names(aid_map), "aid_label in {CONFLICT, NO
 aid_resp <- unname(aid_map[d$aid_label])
 check_rows(!aided | same(d$aid_correct, as.numeric(aid_resp == d$stimulus)),
            "aid_correct == (aid_label == stimulus) on aided trials", d)
-check_rows(!aided | same(d$aid_accuracy_setting, design$aid_accuracy), "aid_accuracy_setting on aided trials", d)
+check_rows(!aided | same(d$aid_accuracy_setting, unname(acc_by_block[d$block])),
+           "aid_accuracy_setting == 0.95 (AUTOMATION1) / 0.65 (AUTOMATION2)", d)
 check_rows(aided | (is.na(d$aid_label) & is.na(d$aid_correct) & is.na(d$followed_aid) &
-                      is.na(d$confidence_condition) & is.na(d$aid_confidence)),
-           "aid fields empty on CALIBRATION trials", d)
+                      is.na(d$aid_accuracy_setting)),
+           "aid fields empty on CALIBRATION and MANUAL trials", d)
 check_rows(!aided | timeout | same(d$followed_aid, as.numeric(d$response == aid_resp)),
            "followed_aid == (response == aid label) on aided answered trials", d)
 check_rows(!(aided & timeout) | is.na(d$followed_aid), "followed_aid empty on timeouts", d)
-check_rows(!aided | same(d$confidence_condition, unname(cond_by_block[d$block])),
-           "confidence_condition matches block", d)
-shown <- vapply(d$confidence_condition, function(c) !is.na(c) && isTRUE(cond_spec[[c]]$shown), logical(1))
-check_rows(!aided | same(d$aid_confidence_shown, as.numeric(shown)), "aid_confidence_shown matches condition", d)
-check_rows(!aided | (is.na(d$aid_confidence) == !shown), "aid_confidence present iff shown", d)
-rng <- design$confidence_range
-check_rows(!shown | (d$aid_confidence >= rng[1] & d$aid_confidence <= rng[2] &
-                       d$aid_confidence == round(d$aid_confidence)),
-           sprintf("aid_confidence integer in [%d, %d]", rng[1], rng[2]), d)
-target_mean <- vapply(d$confidence_condition, function(c) {
-  if (is.na(c) || is.null(cond_spec[[c]]$target_mean)) NA_real_ else as.numeric(cond_spec[[c]]$target_mean)
-}, numeric(1))
-check_rows(!shown | same(d$conf_target_mean, target_mean), "conf_target_mean matches condition", d)
 
 # ---------------------------------------------------------------------------
 section("RT and timeout coding (ptb_queue_flip_v1)")
@@ -195,8 +196,8 @@ late <- d %>% group_by(participant_id) %>%
             max_flip_interval_ms = round(1000 * suppressWarnings(max(max_flip_interval_s, na.rm = TRUE)), 2),
             .groups = "drop")
 print(as.data.frame(late), row.names = FALSE)
-dc_path <- file.path(data_dir, "data_aid_confidence_display_checks.csv")
-if (check(file.exists(dc_path), "data_aid_confidence_display_checks.csv exists")) {
+dc_path <- file.path(data_dir, "data_eye_tracking_display_checks.csv")
+if (check(file.exists(dc_path), "data_eye_tracking_display_checks.csv exists")) {
   dc <- read_csv(dc_path, col_types = cols(.default = col_character()))
   if (nrow(dc)) {
     dc$participant_id <- as.integer(dc$participant_id)
@@ -261,46 +262,167 @@ for (pid in participants) {
 }
 
 # ---------------------------------------------------------------------------
-section("Design cells per aided block (complete blocks; recomputed from trial rows)")
+section("Design cells per block (complete blocks; recomputed from trial rows)")
 round_half_up <- function(x) floor(x + 0.5)
-cells <- d %>% filter(aided) %>%
-  group_by(participant_id, block, confidence_condition) %>%
+cells <- d %>%
+  group_by(participant_id, block) %>%
   summarise(n = n(), n_conflict = sum(stimulus == "conflict"), n_aid_correct = sum(aid_correct == 1),
             n_aid_err_conflict = sum(aid_correct == 0 & stimulus == "conflict"),
-            mean_conf = if (all(is.na(aid_confidence))) NA_real_ else mean(aid_confidence),
-            r_conf = if (all(is.na(aid_confidence))) NA_real_ else suppressWarnings(cor(aid_confidence, aid_correct)),
+            n_aid_err_nonconflict = sum(aid_correct == 0 & stimulus == "nonconflict"),
             .groups = "drop")
 for (i in seq_len(nrow(cells))) {
   cl <- cells[i, ]
   if (is.null(complete_block[[paste(cl$participant_id, cl$block)]])) next
   tag <- sprintf("participant %d %s", cl$participant_id, cl$block)
   n <- cl$n
-  n_err <- n - round_half_up(n * design$aid_accuracy)
-  check(cl$n_aid_correct == round_half_up(n * design$aid_accuracy),
-        sprintf("%s: %d/%d aid-correct", tag, cl$n_aid_correct, n))
   check(cl$n_conflict %in% c(floor(n / 2), ceiling(n / 2)), sprintf("%s: %d/%d conflict", tag, cl$n_conflict, n))
-  prop <- n_err * cl$n_conflict / n
-  check(abs(cl$n_aid_err_conflict - prop) <= 1, sprintf("%s: aid errors split by class (%d conflict of %d)",
-                                                        tag, cl$n_aid_err_conflict, n_err))
-  spec <- cond_spec[[cl$confidence_condition]]
-  if (isTRUE(spec$shown)) {
-    check(abs(cl$mean_conf - spec$target_mean) <= design$confidence_mean_tolerance,
-          sprintf("%s: mean confidence %.2f (target %g +/- %g)", tag, cl$mean_conf, spec$target_mean,
-                  design$confidence_mean_tolerance))
-    check(abs(cl$r_conf - design$confidence_target_r) <= design$confidence_r_tolerance + 1e-12,
-          sprintf("%s: r(confidence, aid correct) = %.3f (target %.2f +/- %.2f)", tag, cl$r_conf,
-                  design$confidence_target_r, design$confidence_r_tolerance))
+  if (cl$block %in% names(acc_by_block)) {
+    acc <- acc_by_block[[cl$block]]
+    n_err <- n - round_half_up(n * acc)
+    check(cl$n_aid_correct == n - n_err, sprintf("%s: %d/%d aid-correct (%.2f)", tag, cl$n_aid_correct, n, acc))
+    prop <- n_err * cl$n_conflict / n
+    check(abs(cl$n_aid_err_conflict - prop) <= 0.5 + 1e-9,
+          sprintf("%s: aid errors %d conflict / %d non-conflict (exact per conflict status: %.1f)",
+                  tag, cl$n_aid_err_conflict, cl$n_aid_err_nonconflict, prop))
   }
 }
-summary_path <- file.path(data_dir, "data_aid_confidence_summary.csv")
-if (check(file.exists(summary_path), "data_aid_confidence_summary.csv exists")) {
-  s <- read_csv(summary_path, col_types = cols(.default = col_character()))
-  check(nrow(s) == length(participants) * length(design$main_blocks),
-        sprintf("confidence summary: %d rows (participants x aided blocks)", nrow(s)))
-  check(all(s$confidence_condition == unname(cond_by_block[s$block])), "confidence summary conditions match blocks")
-  s_shown <- s[s$confidence_shown == "1", ]
-  check(all(abs(num(s_shown$planned_r) - design$confidence_target_r) <= design$confidence_r_tolerance + 1e-9),
-        "confidence summary planned_r within target")
+
+# ---------------------------------------------------------------------------
+section("Eye tracking")
+modes <- sort(unique(d$et_mode))
+info("et_mode: %s", paste(sprintf("%s (%d rows)", modes, as.integer(table(d$et_mode)[modes])), collapse = ", "))
+check_rows(d$et_mode %in% design$eyetracker_modes, "et_mode is a known mode", d)
+if (expect_pilot || allow_no_et) {
+  info("et_mode other than eyelink accepted (%s)", if (expect_pilot) "--expect-pilot" else "--allow-no-eyetracker")
+} else {
+  check_rows(d$et_mode == "eyelink", "et_mode == eyelink on every non-pilot row", d)
+}
+per_session_mode <- d %>% group_by(participant_id) %>% summarise(n = n_distinct(et_mode), .groups = "drop")
+check(all(per_session_mode$n == 1L), "one eye-tracker mode per session")
+tracked <- d$et_mode != "none"
+check_rows(!tracked | (!is.na(d$edf_file) & nzchar(d$edf_file)), "edf_file recorded on tracked rows", d)
+check_rows(!tracked | !is.na(d$et_trialid), "et_trialid recorded on tracked rows", d)
+dup_id <- d %>% filter(tracked) %>% count(participant_id, et_trialid) %>% filter(n > 1)
+check(nrow(dup_id) == 0L, "et_trialid unique within each session",
+      sprintf("participant %s %s", dup_id$participant_id, dup_id$et_trialid))
+check_rows(!tracked | (d$et_n_msgs_in_window == 1 & is.finite(d$et_msg_max_send_ms) & d$et_msg_max_send_ms >= 0),
+           "one message (STIM_ONSET) inside each response window, send time logged", d)
+clocked <- d$et_mode %in% c("eyelink", "simulated")
+check_rows(!clocked | (is.finite(d$et_onset_tracker_ms) & is.finite(d$et_clock_gap_ms) & d$et_clock_gap_ms >= 0),
+           "tracker-clock onset and clock-pair gap on eyelink/simulated rows", d)
+if (any(clocked)) {
+  inc <- d %>% filter(clocked) %>% group_by(participant_id) %>%
+    summarise(ok = all(diff(et_onset_tracker_ms) > 0), .groups = "drop")
+  check(all(inc$ok), "et_onset_tracker_ms strictly increases within each session")
+  slope <- d %>% filter(clocked) %>% group_by(participant_id) %>%
+    summarise(ms_per_s = if (n() > 1) unname(coef(lm(et_onset_tracker_ms ~ stimulus_onset_s))[2]) else NA_real_,
+              max_gap_ms = round(max(et_clock_gap_ms), 4), max_msg_ms = round(max(et_msg_max_send_ms), 4),
+              .groups = "drop")
+  check(all(is.na(slope$ms_per_s) | abs(slope$ms_per_s - 1000) < 1), "tracker clock runs at 1000 ms per GetSecs s (+/- 0.1%)")
+  print(as.data.frame(slope), row.names = FALSE)
+}
+tb_path <- file.path(data_dir, "data_eye_tracking_tracker_blocks.csv")
+if (check(file.exists(tb_path), "data_eye_tracking_tracker_blocks.csv exists")) {
+  tb <- read_csv(tb_path, col_types = cols(.default = col_character()))
+  sessions <- d %>% group_by(participant_id, run_timestamp, block_idx, block) %>%
+    summarise(n_rows = n(), mode = first(et_mode), edf = first(edf_file), .groups = "drop")
+  if (nrow(tb)) {
+    tb$participant_id <- as.integer(tb$participant_id)
+    tb$block_idx <- as.integer(tb$block_idx)
+    j <- sessions %>% left_join(tb, by = c("participant_id", "run_timestamp", "block_idx"), suffix = c("", ".tb"))
+    tag <- sprintf("participant %s block %s %s", j$participant_id, j$block_idx, j$block)
+    check(all(!is.na(j$block.tb)) && all(j$block.tb == j$block, na.rm = TRUE),
+          "one tracker-block row per block (same block name)", tag[is.na(j$block.tb) | j$block.tb != j$block])
+    dup <- tb %>% count(participant_id, run_timestamp, block_idx) %>% filter(n > 1)
+    check(nrow(dup) == 0L, "no duplicate tracker-block rows")
+    ok_status <- unlist(design$edf_transfer_ok)
+    exp_status <- unname(ok_status[j$mode])
+    tracked_blocks <- j$mode != "none"
+    check(all(!tracked_blocks | (!is.na(j$edf_transfer_status) & j$edf_transfer_status == exp_status)),
+          "EDF transfer OK for every tracked block (eyelink: ok)",
+          paste(tag, j$edf_transfer_status)[tracked_blocks & (is.na(j$edf_transfer_status) | j$edf_transfer_status != exp_status)])
+    has_file <- j$mode %in% c("eyelink", "simulated")
+    check(all(!has_file | (num(j$edf_bytes) > 0)), "EDF (or simulated ASC) file has bytes",
+          tag[has_file & !(num(j$edf_bytes) > 0)])
+    check(all(!tracked_blocks | (!is.na(j$edf_local_path) & basename(j$edf_local_path) == j$edf)),
+          "trial rows name the block's EDF file", tag[tracked_blocks & (is.na(j$edf_local_path) | basename(j$edf_local_path) != j$edf)])
+    check(all(!tracked_blocks | grepl("^[A-Za-z0-9_]{1,8}$", j$edf_host_name)), "Host PC EDF names <= 8 characters [A-Za-z0-9_]")
+    hosts <- tb %>% filter(edf_host_name != "" & !is.na(edf_host_name))
+    check(!anyDuplicated(hosts$edf_host_name), "Host PC EDF names unique (reruns never overwrite)")
+    check(all(num(tb$blocking_calls_in_window) == 0), "no blocking tracker call inside a response window")
+    check(all(!tracked_blocks | num(j$n_trials_recorded) == j$n_rows), "trials recorded == trial rows per block",
+          tag[tracked_blocks & num(j$n_trials_recorded) != j$n_rows])
+    first_block <- j$block_idx == 1L & tracked_blocks
+    check(all(j$calibration_done[first_block] == "1" | j$mode[first_block] == "dummy"),
+          "calibration + validation at session start (block 1)")
+    val <- tb %>% filter(validation_avg_err_deg != "" & !is.na(validation_avg_err_deg)) %>%
+      transmute(participant_id, block_idx, block, eye = validation_eye, avg = num(validation_avg_err_deg),
+                max = num(validation_max_err_deg), drift = drift_check_status)
+    if (nrow(val)) {
+      print(as.data.frame(val), row.names = FALSE)
+      bad <- val %>% filter(!(avg < 0.5 & max < 1.0))
+      if (nrow(bad)) warn(sprintf("%d validation(s) above the recommended avg < 0.5 / max < 1.0 deg (not enforced)", nrow(bad)))
+    }
+  } else {
+    check(all(sessions$mode == "none"), "tracker-block rows present")
+  }
+}
+
+# ---------------------------------------------------------------------------
+section("Screen geometry and AOIs (padded; AC1 / AC2 / AID never overlap during the response window)")
+ppd <- d$screen_width_px / d$screen_width_cm * 2 * d$view_distance_cm * tan(pi / 360)
+check_rows(abs(d$px_per_deg - ppd) < 1e-3, "px_per_deg == width_px / width_cm * 2 * distance * tan(0.5 deg)", d)
+check_rows(d$aoi_pad_deg == design$aoi_pad_deg & abs(d$aoi_pad_px - d$aoi_pad_deg * d$px_per_deg) < 1e-3,
+           sprintf("AOIs padded by %g deg", design$aoi_pad_deg), d)
+geom <- d %>% group_by(participant_id) %>%
+  summarise(screen = paste(unique(paste0(screen_width_px, "x", screen_height_px)), collapse = "/"),
+            width_cm = paste(unique(screen_width_cm), collapse = "/"),
+            distance_cm = paste(unique(view_distance_cm), collapse = "/"),
+            px_per_deg = round(first(px_per_deg), 2), mean_rejections = round(mean(aoi_rejections), 2),
+            .groups = "drop")
+print(as.data.frame(geom), row.names = FALSE)
+check(all(!grepl("/", geom$screen) & !grepl("/", geom$width_cm) & !grepl("/", geom$distance_cm)),
+      "one screen geometry per session")
+check_rows(is.finite(d$aoi_rejections) & d$aoi_rejections >= 0 & d$aoi_rejections == round(d$aoi_rejections),
+           "aoi_rejections is a non-negative count", d)
+aoi <- function(name) {
+  p <- paste0("aoi_", tolower(name), "_")
+  list(x = d[[paste0(p, "x")]], y = d[[paste0(p, "y")]], w = d[[paste0(p, "w")]], h = d[[paste0(p, "h")]],
+       vx = d[[paste0(p, "vx")]], vy = d[[paste0(p, "vy")]])
+}
+all_aoi <- lapply(setNames(design$aoi_names, design$aoi_names), aoi)
+check_rows(Reduce(`&`, lapply(all_aoi, function(a) is.finite(a$x) & is.finite(a$y) & a$w > 0 & a$h > 0 &
+                                     is.finite(a$vx) & is.finite(a$vy))),
+           "every AOI has a finite rect and velocity", d)
+check_rows(all_aoi$AID$vx == 0 & all_aoi$AID$vy == 0 & all_aoi$TIMER$vx == 0 & all_aoi$TIMER$vy == 0,
+           "AID and TIMER AOIs are static", d)
+aid_const <- d %>% group_by(participant_id) %>%
+  summarise(n = n_distinct(paste(aoi_aid_x, aoi_aid_y, aoi_aid_w, aoi_aid_h)), .groups = "drop")
+check(all(aid_const$n == 1L), "AID AOI identical on every trial of a session")
+check_rows((all_aoi$AC1$vx^2 + all_aoi$AC1$vy^2) > 0 & (all_aoi$AC2$vx^2 + all_aoi$AC2$vy^2) > 0,
+           "aircraft AOIs move", d)
+# Exact test for two linearly moving rects over [0, deadline]; CSV values are
+# rounded to 1e-4 px, so the rects are shrunk by eps before testing.
+eps <- 0.01
+axis_interval <- function(d0, dv, lo, hi) {
+  inside <- lo < d0 & d0 < hi
+  a <- (lo - d0) / dv
+  b <- (hi - d0) / dv
+  list(lo = ifelse(dv == 0, ifelse(inside, -Inf, NA), pmin(a, b)),
+       hi = ifelse(dv == 0, ifelse(inside, Inf, NA), pmax(a, b)))
+}
+moving_overlap <- function(a, b, t1) {
+  ix <- axis_interval(b$x - a$x, b$vx - a$vx, -(b$w - 2 * eps), a$w - 2 * eps)
+  iy <- axis_interval(b$y - a$y, b$vy - a$vy, -(b$h - 2 * eps), a$h - 2 * eps)
+  lo <- pmax(ix$lo, iy$lo, 0)
+  hi <- pmin(ix$hi, iy$hi, t1)
+  !is.na(lo) & !is.na(hi) & lo < hi
+}
+pairs <- design$aoi_separated_pairs
+pairs <- if (is.matrix(pairs)) lapply(seq_len(nrow(pairs)), function(i) pairs[i, ]) else pairs
+for (pair in pairs) {
+  ov <- moving_overlap(all_aoi[[pair[1]]], all_aoi[[pair[2]]], d$deadline_s)
+  check_rows(!ov, sprintf("padded %s and %s never overlap in [0, deadline]", pair[1], pair[2]), d)
 }
 
 # ---------------------------------------------------------------------------

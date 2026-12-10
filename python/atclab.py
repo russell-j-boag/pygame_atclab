@@ -7,11 +7,15 @@ import argparse
 import time
 import glob
 import itertools
+from datetime import datetime, timezone
 from response_timing import AUDIT_FIELDS, FlashResponses, PsychtoolboxKeyboard, TimingError
+from eyetracker import (ET_BLOCK_FIELDS, ET_MODES, ET_TRIAL_FIELDS, EyeTrackerError, NullTracker,
+                        RECOMMENDED_AVG_ERR_DEG, RECOMMENDED_MAX_ERR_DEG, edf_host_name, make_tracker,
+                        pixels_per_degree)
 from display_timing import (DISPLAY_CHECK_FIELDS, DISPLAY_TRIAL_FIELDS, DisplayInfo, DisplayTimingError,
                             FlipStats, create_task_display, display_check_row)
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any
+from typing import Any, Callable, Dict, List, Optional
 import warnings
 warnings.filterwarnings(
     "ignore",
@@ -33,7 +37,6 @@ SCREEN_WIDTH  = BASE_W
 SCREEN_HEIGHT = BASE_H
 FPS = 60
 
-THEME = "dark"   # options: "grey", "dark"
 
 SHOW_DOMS_OVERLAY = False   # set to 'True' to verify aircraft DOMS and guidecross scaled correctly
 
@@ -55,104 +58,71 @@ CIRCLE_RADIUS  = CIRCLE_RADIUS_BASE
 # Guide cross
 GUIDE_MARGIN_BASE = 20                # pixels from the left edge
 GUIDE_MARGIN      = GUIDE_MARGIN_BASE
-GUIDE_COLOR       = (255, 255, 0)     # pure yellow, super bright
 
 # DOMS (minimum separation) threshold
 DOMS_THRESHOLD_NM = 5.0  # global fixed threshold
 DOMS_EPS_NM = 1e-6       # small buffer to avoid 5nm exactly
 
-# ---------------- Experiment design: aid confidence -----------------------
+# ---------------- Experiment design: reliability x eye tracking -----------
 #
-# Calibration (unaided DOMS-gap staircase targeting 80%) is followed by four
-# aided blocks. The aid is 80% accurate in every aided block; the blocks differ
-# only in the trial-wise confidence the aid displays:
-#   AID_NOCONF  - no confidence information (masked bar, "##%")
-#   AID_ALIGNED - confidence mean 80% (matches the aid's true accuracy)
-#   AID_OVER    - confidence mean 95% (overconfident)
-#   AID_UNDER   - confidence mean 65% (underconfident)
-# In every confidence block, confidence correlates ~.90 with aid correctness.
+# The original pygame_atclab design with 200-trial blocks and eye tracking:
+#   CALIBRATION  300 trials, unaided DOMS-gap staircase targeting 80%
+#   MANUAL       200 trials, no aid (masked banner "########")
+#   AUTOMATION1  200 trials, aid 95% correct (high reliability)
+#   AUTOMATION2  200 trials, aid 65% correct (low reliability)
+# MANUAL / AUTOMATION1 / AUTOMATION2 follow CALIBRATION in the participant's
+# counterbalanced order. Every block: 50:50 conflict, exact aid-correct counts
+# within each conflict status (build_block_schedule), feedback, fixation.
 
 CALIBRATION_N_TRIALS = 300
-AIDED_BLOCK_N_TRIALS = 375
-AID_ACCURACY = 0.80
+MAIN_BLOCK_N_TRIALS = 200
+AID_ACCURACY_HIGH = 0.95
+AID_ACCURACY_LOW = 0.65
 
 # --pilot shortens the session for end-to-end checks (schedules stay exact).
 PILOT_CALIBRATION_N_TRIALS = 40
-PILOT_AIDED_BLOCK_N_TRIALS = 20
+PILOT_MAIN_BLOCK_N_TRIALS = 20
 PILOT_CALIB_EXCLUDE_FIRST = 10
 PILOT_CALIB_SUMMARY_LAST_N = 20
 PILOT_FILE_TAG = "PILOT"
 
-CONFIDENCE_TARGET_R = 0.90       # point-biserial r(confidence, aid correct)
-CONFIDENCE_R_TOLERANCE = 0.02    # accepted block-realised r: target +/- tolerance
-CONFIDENCE_MEAN_TOLERANCE = 0.5  # accepted block-realised mean: target +/- tolerance
-CONFIDENCE_MIN = 50              # displayed confidence range (integer %)
-CONFIDENCE_MAX = 99
-
-# Per-condition generating settings. "sd" is the within-class SD of confidence
-# (same for aid-correct and aid-incorrect trials). The correct/incorrect gap is
-# derived from sd, the aid accuracy and CONFIDENCE_TARGET_R so that r ~= .90
-# while values stay inside [CONFIDENCE_MIN, CONFIDENCE_MAX]; see
-# confidence_class_means().
-CONFIDENCE_CONDITIONS = {
-    "none":    {"shown": False, "target_mean": None, "sd": None},
-    "aligned": {"shown": True,  "target_mean": 80.0, "sd": 4.5},
-    "over":    {"shown": True,  "target_mean": 95.0, "sd": 1.3},
-    "under":   {"shown": True,  "target_mean": 65.0, "sd": 2.4},
-}
-
-MAIN_BLOCK_NAMES = ("AID_NOCONF", "AID_ALIGNED", "AID_OVER", "AID_UNDER")
-CONFIDENCE_CONDITION_BY_BLOCK = {
-    "AID_NOCONF": "none",
-    "AID_ALIGNED": "aligned",
-    "AID_OVER": "over",
-    "AID_UNDER": "under",
-}
+MAIN_BLOCK_NAMES = ("MANUAL", "AUTOMATION1", "AUTOMATION2")
+AID_ACCURACY_BY_BLOCK = {"MANUAL": None, "AUTOMATION1": AID_ACCURACY_HIGH, "AUTOMATION2": AID_ACCURACY_LOW}
 
 # ---------------- Counterbalancing ----------------------------------------
 #
-# Full factorial: 24 orders of the four aided blocks x 2 key mappings = 48 rows.
-# Orders are arranged as six consecutive 4-row Latin squares (left cosets of the
-# Klein four-group, which acts regularly on the four conditions), so every
-# consecutive set of 4 participants is position-balanced. Key mappings alternate
-# within the first 24 rows and reverse in the second 24, so each order is used
-# once with each mapping.
+# Reproduces the original pygame_atclab allocation exactly as a 12-row table:
+# participant 1 -> (MANUAL, AUTOMATION1, AUTOMATION2), cycling through the six
+# orders below (counterbalanced_block_ordering), and the key mapping flips every
+# six participants (counterbalanced_key_mapping): rows 1-6 D=CONFLICT, rows
+# 7-12 J=CONFLICT. Participant p uses row ((p - 1) mod 12) + 1.
 
-COUNTERBALANCE_CYCLE_N = 48
-_KLEIN_FOUR = ((0, 1, 2, 3), (1, 0, 3, 2), (2, 3, 0, 1), (3, 2, 1, 0))
-
-
-def build_condition_orders():
-    orders = []
-    seen = set()
-    for perm in itertools.permutations(range(len(MAIN_BLOCK_NAMES))):
-        if perm in seen:
-            continue
-        for h in _KLEIN_FOUR:
-            coset_member = tuple(h[p] for p in perm)
-            seen.add(coset_member)
-            orders.append(tuple(MAIN_BLOCK_NAMES[i] for i in coset_member))
-    return tuple(orders)
-
-
-CONDITION_ORDERS = build_condition_orders()
+COUNTERBALANCE_CYCLE_N = 12
+CONDITION_ORDERS = (
+    ("MANUAL",      "AUTOMATION1", "AUTOMATION2"),
+    ("MANUAL",      "AUTOMATION2", "AUTOMATION1"),
+    ("AUTOMATION1", "MANUAL",      "AUTOMATION2"),
+    ("AUTOMATION1", "AUTOMATION2", "MANUAL"),
+    ("AUTOMATION2", "MANUAL",      "AUTOMATION1"),
+    ("AUTOMATION2", "AUTOMATION1", "MANUAL"),
+)
 
 
 def build_counterbalance_table():
-    rows = []
     n_orders = len(CONDITION_ORDERS)
-    for i in range(COUNTERBALANCE_CYCLE_N):
-        rows.append({
+    return tuple(
+        {
             "counterbalance_row": i + 1,
             "condition_order_idx": (i % n_orders) + 1,
-            "key_flip": bool(((i // n_orders) + i) % 2),
-        })
-    return tuple(rows)
+            "key_flip": bool((i // n_orders) % 2 == 1),
+        }
+        for i in range(COUNTERBALANCE_CYCLE_N)
+    )
 
 
 COUNTERBALANCE_TABLE = build_counterbalance_table()
-if len(CONDITION_ORDERS) != 24 or len(set(CONDITION_ORDERS)) != 24:
-    raise RuntimeError("Expected 24 distinct condition orders.")
+if sorted(CONDITION_ORDERS) != sorted(itertools.permutations(MAIN_BLOCK_NAMES)):
+    raise RuntimeError("CONDITION_ORDERS must be the six orders of MAIN_BLOCK_NAMES.")
 
 
 def counterbalance_allocation_for_participant(participant_id: int) -> Dict[str, Any]:
@@ -167,22 +137,25 @@ def counterbalance_allocation_for_participant(participant_id: int) -> Dict[str, 
 
 # ---------------- Block definitions --------------------------------------
 
-def _aided_block(name: str) -> Dict[str, Any]:
-    return dict(
+def _main_block(name: str, *, automation_acc: Optional[float]) -> Dict[str, Any]:
+    aided = automation_acc is not None
+    block = dict(
         name=name,
-        N_TRIALS=AIDED_BLOCK_N_TRIALS,
-        AUTOMATION_ON=True,
-        AUTOMATION_ACC=AID_ACCURACY,
-        CONFIDENCE_CONDITION=CONFIDENCE_CONDITION_BY_BLOCK[name],
+        N_TRIALS=MAIN_BLOCK_N_TRIALS,
+        AUTOMATION_ON=aided,
+        AUTOMATION_ACC=float(automation_acc) if aided else 1.0,   # unused when automation is off
         STAIRCASE_ON=False,                # staircase off
         TARGET_ACC=0.80,                   # not used (staircase off), but harmless
         TRIAL_FEEDBACK_ON=True,
         FIXATION_ON=True,
-        ENABLE_POSTBLOCK_QUESTIONS=True,
+        ENABLE_POSTBLOCK_QUESTIONS=aided,  # trust questionnaire after the aided blocks (as the original)
         SHOW_BLOCK_FEEDBACK=True,
         RESET_STAIRCASE=False,             # not used (staircase off), but harmless
         DRT_ON=False,
     )
+    if not aided:
+        block["MASKED_AID_BANNER_ON"] = True
+    return block
 
 
 BLOCKS = [
@@ -191,7 +164,6 @@ BLOCKS = [
         N_TRIALS=CALIBRATION_N_TRIALS,
         AUTOMATION_ON=False,               # automation off
         AUTOMATION_ACC=1.0,                # not used (automation off), but harmless
-        CONFIDENCE_CONDITION=None,
         STAIRCASE_ON=True,                 # staircase on
         TARGET_ACC=0.80,                   # target accuracy for adaptive staircase
         TRIAL_FEEDBACK_ON=True,
@@ -201,10 +173,13 @@ BLOCKS = [
         RESET_STAIRCASE=True,
         DRT_ON=False,
     ),
-    *[_aided_block(name) for name in MAIN_BLOCK_NAMES],
+    _main_block("MANUAL", automation_acc=None),
+    _main_block("AUTOMATION1", automation_acc=AID_ACCURACY_HIGH),
+    _main_block("AUTOMATION2", automation_acc=AID_ACCURACY_LOW),
 ]
 
 # ---------------- Block instructions -------------------------------------
+# Wording restored from pygame_atclab main.
 
 _AID_INTRO_SLIDE = {
     "title": "AUTOMATION BLOCK",
@@ -220,27 +195,8 @@ _AID_INTRO_SLIDE = {
 _AID_RESPONSIBILITY_SLIDE = {
     "title": "",
     "body": (
-        "The automation is not perfect, and it will sometimes make incorrect recommendations. "
         "In the event that the automation makes an incorrect recommendation, it is essential that you perform the correct action. "
         "Remember that deciding whether a pair is a conflict or non-conflict is your responsibility."
-    ),
-}
-
-_CONFIDENCE_SHOWN_SLIDE = {
-    "title": "",
-    "body": (
-        "In this block, the automation will also show how confident it is that its recommendation is correct. "
-        "The bar below the recommendation is filled according to the automation's confidence, "
-        "from 50% (an empty bar: a guess) to 100% (a full bar: certain). "
-        "The number beside the bar shows the same confidence value."
-    ),
-}
-
-_CONFIDENCE_HIDDEN_SLIDE = {
-    "title": "",
-    "body": (
-        "In this block, the automation will not show how confident it is. "
-        "The bar below the recommendation will stay empty and display '##%'. You should ignore it."
     ),
 }
 
@@ -249,17 +205,43 @@ BLOCK_INSTRUCTIONS = {
         {
             "title": "MANUAL BLOCK",
             "body": (
-                "You will now begin your first block of trials. "
-                "In this block there is no decision aid: you will make every judgement on your own."
+                "You will now begin your first block of trials."
             ),
         },
     ],
-    "AID_NOCONF": [_AID_INTRO_SLIDE, _CONFIDENCE_HIDDEN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
-    "AID_ALIGNED": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
-    "AID_OVER": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
-    "AID_UNDER": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
-}
 
+    "MANUAL": [
+        {
+            "title": "MANUAL BLOCK",
+            "body": (
+                "In this block, there is no special information shown at the top of the display.\n"
+                "There is simply a string '########', which you should ignore."
+            ),
+        },
+    ],
+
+    "AUTOMATION1": [
+        _AID_INTRO_SLIDE,
+        {
+            "title": "",
+            "body": (
+                "In the next block, although the automation is highly reliable, it is not perfect, and automation advice errors are unlikely but still possible."
+            ),
+        },
+        _AID_RESPONSIBILITY_SLIDE,
+    ],
+
+    "AUTOMATION2": [
+        _AID_INTRO_SLIDE,
+        {
+            "title": "",
+            "body": (
+                "In the next block, although the automation is reasonably reliable, it is not perfect, and automation advice errors may be relatively common."
+            ),
+        },
+        _AID_RESPONSIBILITY_SLIDE,
+    ],
+}
 
 # ---------------- Adaptive staircase (DOMS discriminability) -------------
 
@@ -292,24 +274,43 @@ AUTOMATION_DELAY_SEC = 0.0    # seconds after trial onset before it appears
 # Show/hide the automation label inside each aircraft info box
 AUTOMATION_IN_INFOBOX = False
 
-# Confidence display condition for the current block (None = no aid / no bar).
-CONFIDENCE_CONDITION: Optional[str] = None
+# ---------------- Gaze-friendly layout (base px at 1280x720; ui()-scaled) --
+# Data blocks and the aid banner are ~1.5x the original sizes so that gaze can
+# be assigned to them reliably; data blocks stay attached by leader lines.
 
-# Confidence bar appearance (base px; scaled with ui() at draw time)
-CONF_BAR_WIDTH_BASE = 200
-CONF_BAR_HEIGHT_BASE = 14
-CONF_BAR_GAP_BASE = 10          # vertical gap below the aid label
-CONF_BAR_LABEL_GAP_BASE = 12    # horizontal gap between label/bar/number
-CONF_BAR_OUTLINE_COLOR = (230, 230, 230)
-CONF_BAR_FILL_COLOR = (190, 190, 190)
-CONF_BAR_TRACK_COLOR = (45, 45, 45)
-CONF_BAR_MASKED_TEXT = "##%"
+INFO_FONT_BASE = 24            # data-block font (original 16)
+INFO_LINE_GAP_BASE = 5         # gap between data-block lines (original 2)
+INFO_PADDING_BASE = 6          # padding inside the data block (original 4)
+INFO_BOX_OFFSET_BASE = 80      # circle centre -> data block top-left distance (as original)
+LEADER_PAD_BASE = 16           # leader-line gap at the circle and at the block (as original)
+AID_LABEL_FONT_BASE = 28       # "AID JUDGES:" (original 20)
+AID_FONT_BASE = 48             # CONFLICT / NON-CONF / ######## (original 32, bold)
+AID_LINE_GAP_BASE = 4          # gap between the banner lines
+AID_BANNER_Y_BASE = 20         # banner top (as original)
+HUD_FONT_BASE = 24             # timer and trial counter (as original)
+HUD_CORNER_PAD_BASE = 16
+AID_LABELS = ("CONFLICT", "NON-CONF")
+
+# ---------------- Areas of interest (AOIs) and screen geometry -----------
+# Placeholders: measure the lab screen's visible width and the eye-to-screen
+# distance and pass them with --screen-width-cm / --view-distance-cm (R:
+# screen_width_cm / view_distance_cm). px_per_deg uses the actual window
+# surface width, which is also the EyeLink screen_pixel_coords space.
+
+SCREEN_WIDTH_CM_DEFAULT = 53.0
+VIEW_DISTANCE_CM_DEFAULT = 60.0
+SCREEN_WIDTH_CM = SCREEN_WIDTH_CM_DEFAULT
+VIEW_DISTANCE_CM = VIEW_DISTANCE_CM_DEFAULT
+AOI_PAD_DEG = 1.0
+AOI_NAMES = ("AID", "AC1", "AC2", "TIMER")
+AOI_MAX_GEOMETRY_ATTEMPTS = 5000
+SHOW_AOIS = False              # --show-aois (development only): draw the padded AOIs
 
 # ---------------- Masked aid banner (for MANUAL blocks) ------------------
 
 MASKED_AID_BANNER_ON   = False
 MASKED_AID_BANNER_TEXT = "########"
-MASKED_AID_BANNER_Y    = 20  # baseline px (will be ui()'d at draw time)
+MASKED_AID_BANNER_Y    = AID_BANNER_Y_BASE  # same position as the aid banner (ui()'d at draw time)
 
 # Default number of trials
 N_TRIALS       = 20
@@ -325,53 +326,47 @@ SPEED_MAX = 15
 MIN_SCREEN_TIME_MS = 250
 
 # ---------------- Display element colours --------------------------------
+# Pupil-ready, constant-luminance greyscale. Everything shown during a block
+# (background, radar disc, routes, aircraft, data blocks, leader lines, aid
+# banner, timer, trial counter, guide cross, fixation cross, feedback words and
+# the block screens) uses these greys: the aid labels and the three feedback
+# words share one grey and nothing flashes in colour. The fixation and feedback
+# screens show the same disc and HUD as the trial screen, so only small elements
+# change between fixation, stimulus and feedback; tests/test_eye_tracking_display.py
+# checks every frame's mean relative luminance is within +/-2% of the trial screen.
 
-if THEME == "grey":
+BG_COLOR        = (128, 128, 128)   # mid-grey background (pupil mid-range)
+BG_CIRCLE_COLOR = (138, 138, 138)   # radar disc, slightly lighter
+ROUTE_COLOR     = (96, 96, 96)      # route lines, darker than the disc
+ELEMENT_COLOR   = (30, 30, 30)      # aircraft, probes, data blocks, leader lines, HUD, labels
 
-    BG_COLOR        = (70, 70, 70)      # dark grey background
-    BG_CIRCLE_COLOR = (128, 128, 128)   # neutral grey airspace
+AIRCRAFT_COLOR  = ELEMENT_COLOR
+INFOBOX_COLOR   = ELEMENT_COLOR
+AC1_CIRCLE_COLOR   = AIRCRAFT_COLOR
+AC2_CIRCLE_COLOR   = AIRCRAFT_COLOR
+PROBE_TIP_COLOR = ELEMENT_COLOR
+TEXT_COLOR      = ELEMENT_COLOR
+AID_TEXT_COLOR  = ELEMENT_COLOR
+GUIDE_COLOR     = ELEMENT_COLOR     # scale bar / guide cross (original: yellow)
 
-    ROUTE_COLOR     = (0, 0, 0)         # black routes
+# Feedback words: one grey for all outcomes (original: green / red / yellow).
+CORRECT_COLOR   = ELEMENT_COLOR
+INCORRECT_COLOR = ELEMENT_COLOR
+TOO_SLOW_COLOR  = ELEMENT_COLOR
+PM_COLOR        = ELEMENT_COLOR
 
-    AIRCRAFT_COLOR  = (25, 45, 90)      # navy aircraft
-    INFOBOX_COLOR   = (25, 45, 90)
-
-    AC1_CIRCLE_COLOR   = AIRCRAFT_COLOR
-    AC2_CIRCLE_COLOR   = AIRCRAFT_COLOR
-
-    TEXT_COLOR      = (235, 235, 235)
-
-elif THEME == "dark":
-
-    # original dark theme
-    BG_COLOR        = (20, 20, 20)      # nearly black
-    BG_CIRCLE_COLOR = (30, 30, 30)      # slightly lighter airspace
-
-    ROUTE_COLOR     = (100, 100, 100)   # grey routes
-
-    AIRCRAFT_COLOR  = (255, 255, 255)   # white aircraft
-    INFOBOX_COLOR   = (255, 255, 255)
-
-    AC1_CIRCLE_COLOR   = AIRCRAFT_COLOR
-    AC2_CIRCLE_COLOR   = AIRCRAFT_COLOR
-
-    TEXT_COLOR      = (240, 240, 240)
-
-# Feedback colours
-CORRECT_COLOR   = (0, 200, 0)
-INCORRECT_COLOR = (220, 50, 50)
-TOO_SLOW_COLOR  = (200, 200, 0)
-PM_COLOR        = (80, 160, 255)
+# Operator-only overlays (never shown to participants in a real session).
+AOI_DEBUG_COLOR = (255, 0, 255)
 
 # ---------------- Pre-trial fixation screen ------------------------------
 
 FIXATION_ON = True              # master switch
 FIXATION_DURATION_MS = 750      # e.g., 750 ms
 
-FIX_COLOR = (240, 240, 240)
+FIX_COLOR = ELEMENT_COLOR
 FIX_SIZE_BASE      = 21             # half-length of each arm (pixels)
 FIX_SIZE           = FIX_SIZE_BASE
-FIX_THICKNESS_BASE = 1              # line thickness
+FIX_THICKNESS_BASE = 2              # line thickness (original 1)
 FIX_THICKNESS  = FIX_THICKNESS_BASE
 
 # ---------------- Post-block slider questions -----------------------------
@@ -613,9 +608,10 @@ class TrialSpec:
     auto_fail_prop: Optional[float] = None
     auto_delay: Optional[float] = None
     context_id: Optional[int] = None
-    # Aid confidence (integer %, None when not shown) and the block's condition
-    aid_confidence: Optional[int] = None
-    confidence_condition: Optional[str] = None
+    # Padded AOIs at stimulus onset: {name: (x, y, w, h, vx, vy)} in px and px/s
+    # (see compute_trial_aois); geometry rejections needed to keep them apart.
+    aois: Optional[Dict[str, tuple]] = None
+    aoi_rejections: Optional[int] = None
 
     # Staircase diagnostics
     stair_gap_nm: Optional[float] = None
@@ -632,6 +628,14 @@ class TrialSpec:
 
 
 # ---------------- Results schema (fixed columns across all CSVs) ---------
+
+GEOMETRY_TRIAL_FIELDS = (
+    "screen_width_px", "screen_height_px", "screen_width_cm", "view_distance_cm",
+    "px_per_deg", "aoi_pad_deg", "aoi_pad_px", "aoi_rejections",
+)
+AOI_TRIAL_FIELDS = tuple(
+    f"aoi_{name.lower()}_{part}" for name in AOI_NAMES for part in ("x", "y", "w", "h", "vx", "vy")
+)
 
 ALL_RESULT_FIELDS = [
     # identifiers
@@ -662,9 +666,14 @@ ALL_RESULT_FIELDS = [
     "automation", "aid_label", "aid_correct", "auto_fail", 
     "aid_accuracy_setting", "auto_fail_prop", "aid_onset_s", "aid_onset_ms",
 
-    # aid confidence
-    "confidence_condition", "aid_confidence", "aid_confidence_shown",
-    "conf_target_mean", "conf_target_r", "followed_aid",
+    "followed_aid",
+
+    # eye tracking (see python/eyetracker.py)
+    *ET_TRIAL_FIELDS,
+
+    # screen geometry and padded AOIs at stimulus onset (x, y, w, h px; vx, vy px/s)
+    *GEOMETRY_TRIAL_FIELDS,
+    *AOI_TRIAL_FIELDS,
 
     # PM
     "is_PM", "PM_prop",
@@ -889,7 +898,6 @@ def apply_block_settings(block: Dict[str, Any]):
     This keeps the rest of the code unchanged (it reads globals).
     """
     global AUTOMATION_ON, AUTOMATION_ACC, AUTOMATION_DELAY_SEC
-    global CONFIDENCE_CONDITION
     global STAIRCASE_ON, TARGET_ACC
     global TRIAL_FEEDBACK_ON
     global FIXATION_ON
@@ -903,12 +911,6 @@ def apply_block_settings(block: Dict[str, Any]):
         AUTOMATION_ACC = float(block["AUTOMATION_ACC"])
     if "AUTOMATION_DELAY_SEC" in block:
         AUTOMATION_DELAY_SEC = float(block["AUTOMATION_DELAY_SEC"])
-
-    # Confidence display condition (None outside aided blocks)
-    cond = block.get("CONFIDENCE_CONDITION", None)
-    if cond is not None and cond not in CONFIDENCE_CONDITIONS:
-        raise ValueError(f"Unknown CONFIDENCE_CONDITION {cond!r} in block {block.get('name')!r}")
-    CONFIDENCE_CONDITION = cond
 
     # Masked aid banner (drawing-only; does not affect automation logic)
     if "MASKED_AID_BANNER_ON" in block:
@@ -975,133 +977,19 @@ def _round_half_random(x: float, rng) -> int:
     return int(lo + (1 if frac > 0.5 else 0))
 
 
-def confidence_class_means(target_mean: float, sd: float,
-                           aid_acc: float = AID_ACCURACY,
-                           r: float = CONFIDENCE_TARGET_R) -> tuple:
-    """
-    Class means of displayed confidence for aid-correct and aid-incorrect trials.
-
-    With aid accuracy p (q = 1 - p), a common within-class SD `sd`, and a gap d
-    between the class means, the point-biserial correlation between confidence
-    and aid correctness is r = d*sqrt(pq) / sqrt(sd^2 + pq*d^2), so
-        d = sd * r / sqrt(pq * (1 - r^2)).
-    The class means are placed so the overall mean equals target_mean:
-        M_correct = target_mean + q*d,   M_incorrect = target_mean - p*d.
-    Returns (M_correct, M_incorrect, d).
-    """
-    p = float(aid_acc)
-    q = 1.0 - p
-    if not (0.0 < p < 1.0):
-        raise ValueError("aid_acc must be strictly between 0 and 1 for a confidence schedule")
-    d = float(sd) * float(r) / math.sqrt(p * q * (1.0 - float(r) ** 2))
-    return float(target_mean) + q * d, float(target_mean) - p * d, d
-
-
-def confidence_schedule_stats(confidences: List[Optional[float]],
-                              aid_correct: List[bool]) -> Dict[str, Any]:
-    """Realised block statistics for a confidence schedule (shown trials only)."""
-    pairs = [(float(c), 1.0 if a else 0.0) for c, a in zip(confidences, aid_correct) if c is not None]
-    n = len(pairs)
-    out: Dict[str, Any] = {
-        "n": n, "mean": float("nan"), "sd": float("nan"), "r": float("nan"),
-        "mean_correct": float("nan"), "mean_incorrect": float("nan"),
-        "min": float("nan"), "max": float("nan"),
-    }
-    if n == 0:
-        return out
-    xs = [c for c, _ in pairs]
-    ys = [a for _, a in pairs]
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    sxx = sum((x - mx) ** 2 for x in xs)
-    syy = sum((y - my) ** 2 for y in ys)
-    sxy = sum((x - mx) * (y - my) for x, y in pairs)
-    out["mean"] = mx
-    out["sd"] = math.sqrt(sxx / (n - 1)) if n > 1 else float("nan")
-    out["r"] = sxy / math.sqrt(sxx * syy) if sxx > 0 and syy > 0 else float("nan")
-    corr = [x for x, y in pairs if y == 1.0]
-    inc = [x for x, y in pairs if y == 0.0]
-    out["mean_correct"] = sum(corr) / len(corr) if corr else float("nan")
-    out["mean_incorrect"] = sum(inc) / len(inc) if inc else float("nan")
-    out["min"] = min(xs)
-    out["max"] = max(xs)
-    return out
-
-
-def generate_confidence_schedule(aid_correct: List[bool], condition: Optional[str],
-                                 rng=None, max_attempts: int = 5000) -> List[Optional[int]]:
-    """
-    Trial-wise integer confidence (CONFIDENCE_MIN..CONFIDENCE_MAX) for a block's
-    aid-correctness schedule, or all None when the condition shows no confidence.
-
-    Values are drawn per class (aid correct / incorrect) from a normal with the
-    class mean from confidence_class_means() and the condition's SD; each class's
-    draws are standardised so the class mean and SD are exact before clipping and
-    rounding. Draws are rejected until the block's own values have
-    mean = target +/- CONFIDENCE_MEAN_TOLERANCE and
-    r = CONFIDENCE_TARGET_R +/- CONFIDENCE_R_TOLERANCE.
-    """
-    if rng is None:
-        rng = random
-    flags = [bool(a) for a in aid_correct]
-    n = len(flags)
-    if condition is None:
-        return [None] * n
-    if condition not in CONFIDENCE_CONDITIONS:
-        raise ValueError(f"Unknown confidence condition {condition!r}")
-    spec = CONFIDENCE_CONDITIONS[condition]
-    if not spec["shown"]:
-        return [None] * n
-
-    n_correct = sum(flags)
-    n_incorrect = n - n_correct
-    if n_correct == 0 or n_incorrect == 0:
-        raise ValueError("A confidence schedule needs both aid-correct and aid-incorrect trials.")
-
-    target_mean = float(spec["target_mean"])
-    sd = float(spec["sd"])
-    m_correct, m_incorrect, _ = confidence_class_means(target_mean, sd, aid_acc=n_correct / n)
-
-    def _class_draws(k: int, mu: float) -> List[float]:
-        z = [rng.gauss(0.0, 1.0) for _ in range(k)]
-        if k >= 2:
-            zm = sum(z) / k
-            zs = math.sqrt(sum((v - zm) ** 2 for v in z) / k)
-            z = [(v - zm) / zs for v in z] if zs > 0 else [0.0] * k
-        else:
-            z = [0.0] * k
-        return [mu + sd * v for v in z]
-
-    for _ in range(int(max_attempts)):
-        draws_c = iter(_class_draws(n_correct, m_correct))
-        draws_i = iter(_class_draws(n_incorrect, m_incorrect))
-        values = []
-        for flag in flags:
-            raw = next(draws_c) if flag else next(draws_i)
-            values.append(int(clamp(_round_half_up(raw), CONFIDENCE_MIN, CONFIDENCE_MAX)))
-        stats = confidence_schedule_stats(values, flags)
-        if (abs(stats["mean"] - target_mean) <= CONFIDENCE_MEAN_TOLERANCE
-                and abs(stats["r"] - CONFIDENCE_TARGET_R) <= CONFIDENCE_R_TOLERANCE):
-            return values
-
-    raise RuntimeError(
-        f"Could not generate a confidence schedule for condition {condition!r} "
-        f"within {max_attempts} attempts (n={n}, n_correct={n_correct})."
-    )
-
-
 def build_block_schedule(n_trials: int, *, automation_on: bool,
-                         aid_acc: float = AID_ACCURACY,
-                         confidence_condition: Optional[str] = None,
+                         aid_acc: float = AID_ACCURACY_HIGH,
                          rng=None) -> List[Dict[str, Any]]:
     """
     Pre-build a shuffled, exact-count schedule for one block.
 
     - Conflict vs non-conflict: exactly half each (odd n: the extra trial's class is random).
-    - Aid correctness (aided blocks): exactly round(n * aid_acc) correct trials,
-      with aid errors split across conflict/non-conflict in proportion to class size.
-    - Aid confidence: generate_confidence_schedule() for the block's condition.
-    Returns a list of dicts with keys is_conflict_target, aid_correct, aid_confidence.
+    - Aid correctness (aided blocks): exactly round(n * aid_acc) correct trials, with
+      the aid errors split across conflict / non-conflict in proportion to class size
+      (an odd split is resolved at random). 200 trials: 95/5 (AUTOMATION1) and 65/35
+      (AUTOMATION2) aid-correct/incorrect within EACH conflict status; pilot 20 trials:
+      19/1 and 13/7 overall, crossed with conflict status as evenly as possible.
+    Returns a list of dicts with keys is_conflict_target, aid_correct.
     """
     if rng is None:
         rng = random
@@ -1114,7 +1002,7 @@ def build_block_schedule(n_trials: int, *, automation_on: bool,
     if not automation_on:
         flags = [True] * n_conf + [False] * n_non
         rng.shuffle(flags)
-        return [{"is_conflict_target": c, "aid_correct": None, "aid_confidence": None} for c in flags]
+        return [{"is_conflict_target": c, "aid_correct": None} for c in flags]
 
     n_correct = _round_half_up(n * float(aid_acc))
     n_incorrect = n - n_correct
@@ -1133,12 +1021,6 @@ def build_block_schedule(n_trials: int, *, automation_on: bool,
     )
     trials = [dict(t) for t in trials]
     rng.shuffle(trials)
-
-    confidences = generate_confidence_schedule(
-        [t["aid_correct"] for t in trials], confidence_condition, rng=rng
-    )
-    for t, c in zip(trials, confidences):
-        t["aid_confidence"] = c
     return trials
 
 
@@ -1511,8 +1393,8 @@ def build_atc_trial(
     staircase: Optional[DomGapStaircase] = None,
     is_conflict_target: Optional[bool] = None,
     aid_correct: Optional[bool] = None,
-    aid_confidence: Optional[int] = None,
-    confidence_condition: Optional[str] = None,
+    aoi_layout: Optional["AOILayout"] = None,
+    enforce_aoi_separation: bool = True,
 ) -> TrialSpec:
     """
     Sample ONE trial on demand, using the same math as the R generator.
@@ -1521,6 +1403,13 @@ def build_atc_trial(
     is_conflict_target / aid_correct are given (see build_block_schedule());
     otherwise they fall back to 50:50 and P(aid correct)=AUTOMATION_ACC draws.
     OOP is a 50:50 random draw per trial.
+
+    Gaze-friendly constraint: with an AOI layout (aoi_layout or the module
+    AOI_LAYOUT set by ATCLabApp), the trial geometry (OOP, speeds, TTMS,
+    bearing) is re-drawn until the padded AC1, AC2 and AID AOIs do not overlap
+    at any time in the response window [0, deadline]. DOMS, conflict status and
+    the aid label are drawn first and kept, so their distributions (and the
+    staircase) are unchanged; the number of re-draws is logged (aoi_rejections).
     """
     y_dim = x_dim * aspect_ratio
     cx = 0.5 * x_dim
@@ -1600,6 +1489,83 @@ def build_atc_trial(
         true_lbl = "CONFLICT" if is_conflict else "NON-CONF"
         auto_fail = (str(automation).upper() != true_lbl)
 
+    # Callsigns per trial with constraints for PM targets:
+    # - If PM trial: exactly one callsign must be ABA-style (L1==L3), other must be non-PM (all distinct letters).
+    # - If non-PM trial: both callsigns must be non-PM (all distinct letters).
+    # (Drawn before the geometry so the AOI constraint can use the real data-block size.)
+    pm_aircraft = random.choice([1, 2]) if is_PM else None
+
+    def draw_cs(required_pm: bool) -> str:
+        # If user provides a pool, we can't guarantee letter-structure constraints.
+        # So only enforce constraints when callsigns is None.
+        if callsigns:
+            return sample_callsign(callsigns)
+
+        for _ in range(20000):
+            cs = sample_callsign_constrained(required_pm)
+            if not enforce_unique_callsigns or used_callsigns is None:
+                return cs
+            if cs not in used_callsigns:
+                used_callsigns.add(cs)
+                return cs
+        # fallback
+        return sample_callsign_constrained(required_pm)
+
+    if is_PM:
+        # One PM-pattern callsign, one non-PM callsign
+        if pm_aircraft == 1:
+            c1 = draw_cs(required_pm=True)
+            c2 = draw_cs(required_pm=False)
+        else:
+            c1 = draw_cs(required_pm=False)
+            c2 = draw_cs(required_pm=True)
+    else:
+        c1 = draw_cs(required_pm=False)
+        c2 = draw_cs(required_pm=False)
+
+    # ensure within-trial different callsigns
+    tries = 0
+    while c2 == c1 and tries < 5000:
+        c2 = draw_cs(required_pm=bool(is_PM and pm_aircraft == 2))
+        tries += 1
+
+    # Separations
+    min_sep = doms * GEOM_SCALE
+    guide_min_sep = DOMS_THRESHOLD_NM * GEOM_SCALE
+
+    layout = aoi_layout if aoi_layout is not None else AOI_LAYOUT
+    rejections = 0
+    for _attempt in range(int(AOI_MAX_GEOMETRY_ATTEMPTS)):
+        trial = _sample_trial_geometry(
+            x_dim=x_dim, y_dim=y_dim, cx=cx, cy=cy, doms=doms, angle_deg=angle_deg,
+            speed_range=speed_range, ttms_range=ttms_range,
+        )
+        trial.update(
+            ac1_fl=float(flight_level), ac2_fl=float(flight_level),
+            callsign1=c1, callsign2=c2,
+            conflict_status=conflict_status, is_conflict=is_conflict,
+            min_sep=min_sep, guide_min_sep=guide_min_sep, deadline=float(default_deadline),
+            doms_nm=float(doms), angle=float(angle_deg),
+            is_PM=bool(is_PM), pm_prop=float(pm_prop) if pm_prop > 0 else None,
+            automation=automation, auto_delay=auto_delay, auto_fail_prop=auto_fail_prop, auto_fail=auto_fail,
+            stair_gap_nm=stair_gap_nm, stair_step_nm=stair_step_nm,
+            doms_mu_low=mu_low, doms_mu_high=mu_high, doms_sd_low=sd_low, doms_sd_high=sd_high,
+            doms_sd=sd_used, stair_update_idx=stair_update_idx,
+        )
+        spec = TrialSpec(**trial)
+        if layout is None:
+            return spec
+        spec.aois = compute_trial_aois(spec, layout)
+        spec.aoi_rejections = rejections
+        if not enforce_aoi_separation or aois_separated(spec.aois, spec.deadline):
+            return spec
+        rejections += 1
+    raise RuntimeError(f"No trial geometry with separated AOIs in {AOI_MAX_GEOMETRY_ATTEMPTS} attempts "
+                       f"(screen {SCREEN_WIDTH}x{SCREEN_HEIGHT}, AOI pad {layout.pad_px:.1f} px).")
+
+
+def _sample_trial_geometry(*, x_dim, y_dim, cx, cy, doms, angle_deg, speed_range, ttms_range) -> Dict[str, Any]:
+    """OOP, speeds, TTMS and bearing for a fixed DOMS (Lindsay ATC math); positions in px."""
     # 50:50 draw for OOP (instead of alternating 1,2,...)
     OOP = 1 if (random.random() < 0.5) else 2
 
@@ -1685,7 +1651,7 @@ def build_atc_trial(
     vel1_y = raw_v1y * GEOM_SCALE
     vel2_x = raw_v2x * GEOM_SCALE
     vel2_y = raw_v2y * GEOM_SCALE
-    
+
     # ---- Ensure velocities point toward centre (robust) ----
     to_cx1 = cx - pos1_start_x
     to_cy1 = cy - pos1_start_y
@@ -1702,126 +1668,14 @@ def build_atc_trial(
         vel2_x = -vel2_x
         vel2_y = -vel2_y
 
-
-    # Callsigns per trial with constraints for PM targets:
-    # - If PM trial: exactly one callsign must be ABA-style (L1==L3), other must be non-PM (all distinct letters).
-    # - If non-PM trial: both callsigns must be non-PM (all distinct letters).
-    pm_aircraft = random.choice([1, 2]) if is_PM else None
-
-    def draw_cs(required_pm: bool) -> str:
-        # If user provides a pool, we can't guarantee letter-structure constraints.
-        # So only enforce constraints when callsigns is None.
-        if callsigns:
-            return sample_callsign(callsigns)
-
-        for _ in range(20000):
-            cs = sample_callsign_constrained(required_pm)
-            if not enforce_unique_callsigns or used_callsigns is None:
-                return cs
-            if cs not in used_callsigns:
-                used_callsigns.add(cs)
-                return cs
-        # fallback
-        return sample_callsign_constrained(required_pm)
-
-    if is_PM:
-        # One PM-pattern callsign, one non-PM callsign
-        if pm_aircraft == 1:
-            c1 = draw_cs(required_pm=True)
-            c2 = draw_cs(required_pm=False)
-        else:
-            c1 = draw_cs(required_pm=False)
-            c2 = draw_cs(required_pm=True)
-    else:
-        c1 = draw_cs(required_pm=False)
-        c2 = draw_cs(required_pm=False)
-
-    # ensure within-trial different callsigns
-    if enforce_unique_callsigns and used_callsigns is not None:
-        # already handled by used_callsigns (across-block), but still protect within-trial
-        tries = 0
-        while c2 == c1 and tries < 5000:
-            # redraw c2 with the same required type
-            if is_PM and pm_aircraft == 2:
-                c2 = draw_cs(required_pm=True)
-            else:
-                c2 = draw_cs(required_pm=False)
-            tries += 1
-    else:
-        while c2 == c1:
-            if is_PM and pm_aircraft == 2:
-                c2 = draw_cs(required_pm=True)
-            else:
-                c2 = draw_cs(required_pm=False)
-
-    # Separations
-    min_sep = doms * GEOM_SCALE
-    guide_min_sep = DOMS_THRESHOLD_NM * GEOM_SCALE
-
-    return TrialSpec(
-        pos1_start_x=pos1_start_x,
-        pos1_start_y=pos1_start_y,
-        vel1_x=vel1_x,
-        vel1_y=vel1_y,
-
-        pos2_start_x=pos2_start_x,
-        pos2_start_y=pos2_start_y,
-        vel2_x=vel2_x,
-        vel2_y=vel2_y,
-
-        route1_start_x=x1start,
-        route1_start_y=y1start,
-        route1_end_x=x1end,
-        route1_end_y=y1end,
-
-        route2_start_x=x2start,
-        route2_start_y=y2start,
-        route2_end_x=x2end,
-        route2_end_y=y2end,
-
-        ac1_speed=float(ac1_speed),
-        ac2_speed=float(ac2_speed),
-        ac1_fl=float(flight_level),
-        ac2_fl=float(flight_level),
-
-        OOP=int(OOP),
-        TCOP1=float(TCOP1),
-        TCOP2=float(TCOP2),
-        
-        callsign1=c1,
-        callsign2=c2,
-        
-        conflict_status=conflict_status,
-        is_conflict=is_conflict,
-        min_sep=min_sep,
-        guide_min_sep=guide_min_sep,
-        deadline=float(default_deadline),
-        
-        doms_nm=float(doms),
-        ttms=float(ttms),
-        angle=float(angle_deg),
-        theta1=float(theta1),
-        theta2=float(theta2),
-
-        is_PM=bool(is_PM),
-        pm_prop=float(pm_prop) if pm_prop > 0 else None,
-        
-        automation=automation,
-        auto_delay=auto_delay,
-        auto_fail_prop=auto_fail_prop,
-        auto_fail=auto_fail,
-        aid_confidence=(int(aid_confidence) if (AUTOMATION_ON and aid_confidence is not None) else None),
-        confidence_condition=(confidence_condition if AUTOMATION_ON else None),
-
-        stair_gap_nm=stair_gap_nm,
-        stair_step_nm=stair_step_nm,
-        doms_mu_low=mu_low,
-        doms_mu_high=mu_high,
-        doms_sd_low=sd_low,
-        doms_sd_high=sd_high,
-        doms_sd=sd_used,
-        stair_update_idx=stair_update_idx,
-
+    return dict(
+        pos1_start_x=pos1_start_x, pos1_start_y=pos1_start_y, vel1_x=vel1_x, vel1_y=vel1_y,
+        pos2_start_x=pos2_start_x, pos2_start_y=pos2_start_y, vel2_x=vel2_x, vel2_y=vel2_y,
+        route1_start_x=x1start, route1_start_y=y1start, route1_end_x=x1end, route1_end_y=y1end,
+        route2_start_x=x2start, route2_start_y=y2start, route2_end_x=x2end, route2_end_y=y2end,
+        ac1_speed=float(ac1_speed), ac2_speed=float(ac2_speed),
+        OOP=int(OOP), TCOP1=float(TCOP1), TCOP2=float(TCOP2), ttms=float(ttms),
+        theta1=float(theta1), theta2=float(theta2),
     )
 
 
@@ -2130,237 +1984,287 @@ def draw_fixation_cross(screen,
     pygame.draw.line(screen, color, (cx, cy - size), (cx, cy + size), thickness)
 
 
+# ---------------- Data blocks, aid banner, HUD: shared layout -------------
+# Drawing and the AOI geometry use the same layout functions, so the logged
+# AOIs match what is on screen.
+
+def info_box_layout(font, lines: List[str], top_left, *, padding: Optional[int] = None,
+                    gap: Optional[int] = None):
+    """Rect of a left-justified data block and the top-left of each line."""
+    padding = max(1, ui(INFO_PADDING_BASE)) if padding is None else int(padding)
+    gap = max(1, ui(INFO_LINE_GAP_BASE)) if gap is None else int(gap)
+    sizes = [font.size(str(line)) for line in lines]
+    width = max(w for w, _ in sizes)
+    height = sum(h for _, h in sizes) + gap * (len(lines) - 1)
+    rect = pygame.Rect(int(top_left[0]), int(top_left[1]), int(width + 2 * padding), int(height + 2 * padding))
+    y = rect.top + padding
+    positions = []
+    for _, h in sizes:
+        positions.append((rect.left + padding, y))
+        y += h + gap
+    return rect, positions
+
+
+def info_box_lines(callsign, speed_text, auto_text=None) -> List[str]:
+    lines = [str(callsign), "B737", str(speed_text)]
+    if auto_text is not None:
+        lines.append(str(auto_text))
+    return lines
+
+
 def draw_info_box(screen, font, callsign, speed_text, top_left,
-                  auto_text=None, padding=4, fg=TEXT_COLOR):
+                  auto_text=None, padding=None, fg=None, gap=None):
     """
-    Draw left-justified lines:
+    Draw left-justified lines (one grey, original wording):
       callsign
       'B737'
       speed_text
       [optional] auto_text
     """
-    cs_surf   = font.render(callsign, True, fg)
-    type_surf = font.render("B737",   True, fg)
-    sp_surf   = font.render(speed_text, True, fg)
-
-    auto_surf = None
-    if auto_text is not None:
-        auto_upper = auto_text.upper()
-        auto_color = fg
-
-        if "NON-CONF" in auto_upper or "NONCONFLICT" in auto_upper:
-            auto_color = CORRECT_COLOR
-        elif "CONFLICT" in auto_upper:
-            auto_color = INCORRECT_COLOR
-
-        auto_surf = font.render(auto_text, True, auto_color)
-
-    gap = 2
-
-    width = max(
-        cs_surf.get_width(),
-        type_surf.get_width(),
-        sp_surf.get_width(),
-        auto_surf.get_width() if auto_surf is not None else 0,
-    )
-    height = (
-        cs_surf.get_height()
-        + type_surf.get_height()
-        + sp_surf.get_height()
-        + (auto_surf.get_height() if auto_surf is not None else 0)
-        + 3 * gap
-    )
-
-    box_rect = pygame.Rect(
-        int(top_left[0]),
-        int(top_left[1]),
-        int(width + 2 * padding),
-        int(height + 2 * padding),
-    )
-
-    x = box_rect.left + padding
-    y = box_rect.top + padding
-
-    cs_rect   = cs_surf.get_rect(topleft=(x, y))
-    type_rect = type_surf.get_rect(topleft=(x, cs_rect.bottom + gap))
-    sp_rect   = sp_surf.get_rect(topleft=(x, type_rect.bottom + gap))
-
-    if auto_surf is not None:
-        auto_rect = auto_surf.get_rect(topleft=(x, sp_rect.bottom + gap))
-
-    screen.blit(cs_surf, cs_rect)
-    screen.blit(type_surf, type_rect)
-    screen.blit(sp_surf, sp_rect)
-    if auto_surf is not None:
-        screen.blit(auto_surf, auto_rect)
-
-    return box_rect
+    fg = INFOBOX_COLOR if fg is None else fg
+    lines = info_box_lines(callsign, speed_text, auto_text)
+    rect, positions = info_box_layout(font, lines, top_left, padding=padding, gap=gap)
+    for line, pos in zip(lines, positions):
+        screen.blit(font.render(line, True, fg), pos)
+    return rect
 
 
-def confidence_display_state(trial: Optional["TrialSpec"] = None,
-                             condition: Optional[str] = None) -> Dict[str, Any]:
-    """
-    What the confidence row should show for a trial under a block condition:
-      {"draw": bool, "masked": bool, "confidence": Optional[int]}
-    No row is drawn outside aided blocks (condition None).
-    """
-    cond = condition if condition is not None else (
-        getattr(trial, "confidence_condition", None) if trial is not None else None
-    )
-    if cond is None or cond not in CONFIDENCE_CONDITIONS:
-        return {"draw": False, "masked": False, "confidence": None}
-    if not CONFIDENCE_CONDITIONS[cond]["shown"]:
-        return {"draw": True, "masked": True, "confidence": None}
-    conf = getattr(trial, "aid_confidence", None) if trial is not None else None
-    if conf is None:
-        return {"draw": True, "masked": True, "confidence": None}
-    return {"draw": True, "masked": False, "confidence": int(conf)}
+def speed_labels(trial) -> tuple:
+    fl1, fl2 = int(trial.ac1_fl), int(trial.ac2_fl)
+    return f"{fl1}>{fl1} {trial.ac1_speed:.0f}", f"{fl2}>{fl2} {trial.ac2_speed:.0f}"
 
 
-def draw_confidence_bar(screen, font, *, center_x: int, top: int,
-                        confidence: Optional[float] = None, masked: bool = False,
-                        scale=None, fg=TEXT_COLOR) -> pygame.Rect:
-    """
-    Draw one row: 'CONFIDENCE' [bar filled from 50% to 100%] '87%'.
-    masked=True draws the empty outline with '##%'. The bar is centred on
-    center_x; returns the bounding rect of the whole row.
-    """
-    if scale is None:
-        scale = ui
-    bar_w = max(40, scale(CONF_BAR_WIDTH_BASE))
-    bar_h = max(6, scale(CONF_BAR_HEIGHT_BASE))
-    gap = max(4, scale(CONF_BAR_LABEL_GAP_BASE))
-    outline_w = max(1, scale(2))
+def info_box_offset() -> float:
+    """Diagonal offset (px) of a data block's top-left from its aircraft (up-right)."""
+    return ui(INFO_BOX_OFFSET_BASE) / math.sqrt(2.0)
 
-    row_h = max(bar_h, font.get_linesize())
-    row_cy = int(top + row_h / 2)
 
-    bar_rect = pygame.Rect(0, 0, bar_w, bar_h)
-    bar_rect.center = (int(center_x), row_cy)
-
-    label_surf = font.render("CONFIDENCE", True, fg)
-    label_rect = label_surf.get_rect(midright=(bar_rect.left - gap, row_cy))
-
-    if masked or confidence is None:
-        value_text = CONF_BAR_MASKED_TEXT
-        frac = 0.0
-    else:
-        value = float(clamp(float(confidence), 50.0, 100.0))
-        value_text = f"{int(round(float(confidence)))}%"
-        frac = (value - 50.0) / 50.0
-    value_surf = font.render(value_text, True, fg)
-    value_rect = value_surf.get_rect(midleft=(bar_rect.right + gap, row_cy))
-
-    # Solid track so route lines never show through the empty part of the bar.
-    pygame.draw.rect(screen, CONF_BAR_TRACK_COLOR, bar_rect)
-    if frac > 0:
-        fill_rect = pygame.Rect(bar_rect.left, bar_rect.top, int(round(bar_w * frac)), bar_h)
-        pygame.draw.rect(screen, CONF_BAR_FILL_COLOR, fill_rect)
-    pygame.draw.rect(screen, CONF_BAR_OUTLINE_COLOR, bar_rect, outline_w)
-    screen.blit(label_surf, label_rect)
-    screen.blit(value_surf, value_rect)
-
-    return label_rect.union(bar_rect).union(value_rect)
+def aid_banner_rects(small_font, big_font, label: str, y: int):
+    """Rects of 'AID JUDGES:' and the label line of the top-centre banner."""
+    w1, h1 = small_font.size("AID JUDGES:")
+    rect1 = pygame.Rect(0, 0, w1, h1)
+    rect1.midtop = (SCREEN_WIDTH // 2, int(y))
+    w2, h2 = big_font.size(str(label))
+    rect2 = pygame.Rect(0, 0, w2, h2)
+    rect2.midtop = (SCREEN_WIDTH // 2, rect1.bottom + max(1, ui(AID_LINE_GAP_BASE)))
+    return rect1, rect2
 
 
 def draw_aid_banner_top_center(screen,
                               small_font,
                               big_font,
                               label: str,
-                              y: int = 14,
-                              fg=TEXT_COLOR,
-                              confidence_state: Optional[Dict[str, Any]] = None):
+                              y: Optional[int] = None,
+                              fg=None):
     """
-    Draw centered banner at top:
-      small:  'Aid judges:'
-      large:  CONFLICT / NON-CONF
-      row:    'CONFIDENCE' [bar] '87%'   (only when confidence_state["draw"])
-    Returns the bottom y of the last drawn element.
+    Draw the centred banner at the top (one grey for every label):
+      small:  'AID JUDGES:'
+      large:  CONFLICT / NON-CONF / ########
+    Returns the bottom y of the label line.
     """
+    fg = AID_TEXT_COLOR if fg is None else fg
+    y = ui(AID_BANNER_Y_BASE) if y is None else int(y)
+    rect1, rect2 = aid_banner_rects(small_font, big_font, label, y)
+    screen.blit(small_font.render("AID JUDGES:", True, fg), rect1)
+    screen.blit(big_font.render(str(label), True, fg), rect2)
+    return rect2.bottom
 
-    # ----- Line 1: small text -----
-    line1 = "AID JUDGES:"
-    surf1 = small_font.render(line1, True, fg)
-    rect1 = surf1.get_rect(midtop=(SCREEN_WIDTH // 2, y))
-    screen.blit(surf1, rect1)
 
-    # ----- Line 2: larger coloured label -----
-    label_up = (label or "").upper()
-    label_color = fg
+def hud_rects(font, trial_text: str, timer_text: str):
+    pad = ui(HUD_CORNER_PAD_BASE)
+    tw, th = font.size(timer_text)
+    timer_rect = pygame.Rect(pad, pad, tw, th)
+    hw, hh = font.size(trial_text)
+    header_rect = pygame.Rect(0, 0, hw, hh)
+    header_rect.topright = (SCREEN_WIDTH - pad, pad)
+    return timer_rect, header_rect
 
-    if "NON-CONF" in label_up or "NONCONFLICT" in label_up:
-        label_color = CORRECT_COLOR
-    elif "CONFLICT" in label_up:
-        label_color = INCORRECT_COLOR
 
-    surf2 = big_font.render(label, True, label_color)
-    rect2 = surf2.get_rect(
-        midtop=(SCREEN_WIDTH // 2, rect1.bottom + 2)
-    )
-    screen.blit(surf2, rect2)
+def draw_hud(screen, font, trial_text: str, timer_text: str, color=None):
+    """Trial counter (top right) and countdown timer (top left)."""
+    if font is None:          # headless test harnesses pass no fonts
+        return None, None
+    color = TEXT_COLOR if color is None else color
+    timer_rect, header_rect = hud_rects(font, trial_text, timer_text)
+    screen.blit(font.render(trial_text, True, color), header_rect)
+    screen.blit(font.render(timer_text, True, color), timer_rect)
+    return timer_rect, header_rect
 
-    bottom = rect2.bottom
 
-    # ----- Line 3: confidence bar + number -----
-    if confidence_state and confidence_state.get("draw"):
-        row = draw_confidence_bar(
-            screen,
-            small_font,
-            center_x=SCREEN_WIDTH // 2,
-            top=rect2.bottom + ui(CONF_BAR_GAP_BASE),
-            confidence=confidence_state.get("confidence"),
-            masked=bool(confidence_state.get("masked")),
-            fg=fg,
-        )
-        bottom = row.bottom
+def hud_texts(trial_idx: int, total_trials: int, remaining_s: float):
+    return f"Trial {trial_idx + 1}/{total_trials}", f"{max(0.0, remaining_s):4.1f}s"
 
-    return bottom
+
+# ---------------- Areas of interest ----------------------------------------
+
+def current_px_per_deg() -> float:
+    return pixels_per_degree(SCREEN_WIDTH, SCREEN_WIDTH_CM, VIEW_DISTANCE_CM)
+
+
+@dataclass
+class AOILayout:
+    """Fonts and padding needed to compute AOIs (set by ATCLabApp; see configure_aoi_layout)."""
+    info_font: Any
+    aid_label_font: Any
+    aid_font: Any
+    hud_font: Any
+    pad_px: float
+    px_per_deg: float
+
+
+AOI_LAYOUT: Optional[AOILayout] = None
+
+
+def configure_aoi_layout(info_font, aid_label_font, aid_font, hud_font) -> AOILayout:
+    """Set the module AOI layout from the task fonts and the current screen geometry."""
+    global AOI_LAYOUT
+    ppd = current_px_per_deg()
+    AOI_LAYOUT = AOILayout(info_font, aid_label_font, aid_font, hud_font, AOI_PAD_DEG * ppd, ppd)
+    return AOI_LAYOUT
+
+
+def _pad(rect, pad: float) -> tuple:
+    x, y, w, h = rect
+    return (x - pad, y - pad, w + 2 * pad, h + 2 * pad)
+
+
+def _union(*rects) -> tuple:
+    x0 = min(r[0] for r in rects)
+    y0 = min(r[1] for r in rects)
+    x1 = max(r[0] + r[2] for r in rects)
+    y1 = max(r[1] + r[3] for r in rects)
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def aid_aoi_rect(layout: AOILayout) -> tuple:
+    """Unpadded AID AOI: the banner for the widest of CONFLICT / NON-CONF / ######## (same every trial)."""
+    rects = []
+    for label in AID_LABELS + (MASKED_AID_BANNER_TEXT,):
+        r1, r2 = aid_banner_rects(layout.aid_label_font, layout.aid_font, label, ui(AID_BANNER_Y_BASE))
+        rects += [tuple(r1), tuple(r2)]
+    return _union(*rects)
+
+
+def timer_aoi_rect(layout: AOILayout) -> tuple:
+    """Unpadded TIMER AOI: the countdown text at its widest ('10.0s')."""
+    timer_rect, _ = hud_rects(layout.hud_font, "Trial 1/1", f"{DEADLINE_SEC:4.1f}s")
+    return tuple(timer_rect)
+
+
+def aircraft_aoi_rect(x: float, y: float, box_size, offset: float) -> tuple:
+    """Unpadded aircraft AOI: aircraft symbol + leader line + data block (data block up-right)."""
+    r = float(CIRCLE_RADIUS)
+    bw, bh = box_size
+    circle = (x - r, y - r, 2 * r, 2 * r)
+    box = (x + offset, y - offset, float(bw), float(bh))
+    return _union(circle, box)       # the leader line lies between the two
+
+
+def compute_trial_aois(trial, layout: Optional[AOILayout] = None) -> Optional[Dict[str, tuple]]:
+    """Padded AOIs at stimulus onset: {name: (x, y, w, h, vx, vy)}, px and px/s.
+
+    AID and TIMER are static; AC1/AC2 move with their aircraft, so the AOI at
+    time t after onset is (x + vx*t, y + vy*t, w, h).
+    """
+    layout = AOI_LAYOUT if layout is None else layout
+    if layout is None:
+        return None
+    pad = float(layout.pad_px)
+    offset = info_box_offset()
+    sp1, sp2 = speed_labels(trial)
+    out = {}
+    out["AID"] = _pad(aid_aoi_rect(layout), pad) + (0.0, 0.0)
+    for name, x, y, vx, vy, cs, sp in (
+        ("AC1", trial.pos1_start_x, trial.pos1_start_y, trial.vel1_x, trial.vel1_y, trial.callsign1, sp1),
+        ("AC2", trial.pos2_start_x, trial.pos2_start_y, trial.vel2_x, trial.vel2_y, trial.callsign2, sp2),
+    ):
+        rect, _ = info_box_layout(layout.info_font, info_box_lines(cs, sp), (0, 0))
+        out[name] = _pad(aircraft_aoi_rect(float(x), float(y), rect.size, offset), pad) + (float(vx), float(vy))
+    out["TIMER"] = _pad(timer_aoi_rect(layout), pad) + (0.0, 0.0)
+    return out
+
+
+def _axis_overlap_interval(d0: float, dv: float, lo: float, hi: float):
+    """Times t with lo < d0 + dv*t < hi (open interval), as (t_lo, t_hi) or None."""
+    if dv == 0.0:
+        return (-math.inf, math.inf) if lo < d0 < hi else None
+    a, b = (lo - d0) / dv, (hi - d0) / dv
+    return (min(a, b), max(a, b))
+
+
+def moving_rects_overlap(a, b, t0: float, t1: float) -> bool:
+    """Do two linearly moving rects (x, y, w, h, vx, vy) overlap at any t in [t0, t1]?"""
+    ax, ay, aw, ah, avx, avy = a
+    bx, by, bw, bh, bvx, bvy = b
+    ix = _axis_overlap_interval(bx - ax, bvx - avx, -bw, aw)
+    iy = _axis_overlap_interval(by - ay, bvy - avy, -bh, ah)
+    if ix is None or iy is None:
+        return False
+    lo = max(ix[0], iy[0], t0)
+    hi = min(ix[1], iy[1], t1)
+    return lo < hi or (lo == hi and ix[0] < lo < ix[1] and iy[0] < lo < iy[1])
+
+
+def aois_separated(aois: Dict[str, tuple], deadline: float) -> bool:
+    """Padded AC1, AC2 and AID never overlap during the response window [0, deadline]."""
+    pairs = (("AC1", "AC2"), ("AC1", "AID"), ("AC2", "AID"))
+    return not any(moving_rects_overlap(aois[p], aois[q], 0.0, float(deadline)) for p, q in pairs)
+
+
+def aoi_result_fields(trial) -> Dict[str, Any]:
+    """Screen geometry and AOI columns for the trial CSV (blank without an AOI layout)."""
+    layout = AOI_LAYOUT
+    out: Dict[str, Any] = {
+        "screen_width_px": SCREEN_WIDTH, "screen_height_px": SCREEN_HEIGHT,
+        "screen_width_cm": SCREEN_WIDTH_CM, "view_distance_cm": VIEW_DISTANCE_CM,
+        "px_per_deg": round(current_px_per_deg(), 4), "aoi_pad_deg": AOI_PAD_DEG,
+        "aoi_pad_px": "" if layout is None else round(layout.pad_px, 4),
+        "aoi_rejections": "" if trial.aoi_rejections is None else int(trial.aoi_rejections),
+    }
+    aois = trial.aois if trial.aois is not None else compute_trial_aois(trial)
+    for name in AOI_NAMES:
+        vals = aois.get(name) if aois else None
+        for part, v in zip(("x", "y", "w", "h", "vx", "vy"), vals or ("",) * 6):
+            out[f"aoi_{name.lower()}_{part}"] = "" if v == "" else round(float(v), 4)
+    return out
+
+
+def draw_aoi_overlay(screen, trial, elapsed: float, font=None):
+    """--show-aois (development only): outline the padded AOIs at their current positions."""
+    aois = trial.aois if trial.aois is not None else compute_trial_aois(trial)
+    if not aois:
+        return
+    for name, (x, y, w, h, vx, vy) in aois.items():
+        rect = pygame.Rect(int(round(x + vx * elapsed)), int(round(y + vy * elapsed)), int(round(w)), int(round(h)))
+        pygame.draw.rect(screen, AOI_DEBUG_COLOR, rect, max(1, ui(2)))
+        if font is not None:
+            screen.blit(font.render(name, True, AOI_DEBUG_COLOR), (rect.left + 3, rect.top + 2))
+
+
+# ---------------- Screens: background, fixation, trial --------------------
+
+def draw_task_background(screen, trial: Optional[TrialSpec] = None, *, routes: bool = True,
+                         border_color=None):
+    """Background, radar disc, optional route lines and the guide cross (scale bar)."""
+    screen.fill(BG_COLOR)
+    cx, cy = SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2
+    pygame.draw.circle(screen, BG_CIRCLE_COLOR, (int(cx), int(cy)), SCREEN_HEIGHT // 2, 0)
+    if routes and trial is not None:
+        for sx, sy, ex, ey in ((trial.route1_start_x, trial.route1_start_y, trial.route1_end_x, trial.route1_end_y),
+                               (trial.route2_start_x, trial.route2_start_y, trial.route2_end_x, trial.route2_end_y)):
+            pygame.draw.line(screen, ROUTE_COLOR, (int(sx), int(sy)), (int(ex), int(ey)), max(1, ui(1)))
+    if border_color is not None:
+        pygame.draw.rect(screen, border_color, screen.get_rect(), max(1, ui(8)))
+    guide_min_sep = trial.guide_min_sep if trial is not None else DOMS_THRESHOLD_NM * GEOM_SCALE
+    guide_x = int(GUIDE_MARGIN + guide_min_sep)
+    guide_y = SCREEN_HEIGHT // 2
+    draw_guide_cross(screen, guide_x, guide_y, guide_min_sep)
+    return guide_x, guide_y
 
 
 def draw_blank_radar(screen, trial: TrialSpec, cx: float, cy: float, border_color=None):
-    """Draw background radar + guide cross (no aircraft, no routes)."""
-    screen.fill(BG_COLOR)
-
-    # Background circle
-    big_radius = SCREEN_HEIGHT // 2
-    pygame.draw.circle(
-        screen,
-        BG_CIRCLE_COLOR,
-        (int(cx), int(cy)),
-        big_radius,
-        0,
-    )
-    
-    # Route lines
-    pygame.draw.line(
-        screen,
-        ROUTE_COLOR,
-        (int(trial.route1_start_x), int(trial.route1_start_y)),
-        (int(trial.route1_end_x),   int(trial.route1_end_y)),
-        1,
-    )
-    pygame.draw.line(
-        screen,
-        ROUTE_COLOR,
-        (int(trial.route2_start_x), int(trial.route2_start_y)),
-        (int(trial.route2_end_x),   int(trial.route2_end_y)),
-        1,
-    )
-
-    # Optional context border
-    if border_color is not None:
-        pygame.draw.rect(
-            screen,
-            border_color,
-            screen.get_rect(),
-            8
-        )
-
-    # Guide cross
-    guide_x = int(GUIDE_MARGIN + trial.guide_min_sep)
-    guide_y = SCREEN_HEIGHT // 2
-    draw_guide_cross(screen, guide_x, guide_y, trial.guide_min_sep)
-
+    """Draw background radar, routes and guide cross (no aircraft)."""
+    guide_x, guide_y = draw_task_background(screen, trial, routes=True, border_color=border_color)
     if SHOW_DOMS_OVERLAY:
         draw_doms_marker_and_label(
             screen,
@@ -2372,9 +2276,117 @@ def draw_blank_radar(screen, trial: TrialSpec, cx: float, cy: float, border_colo
             doms_px=trial.min_sep,
             doms_nm=trial.doms_nm,
             color=TEXT_COLOR,
-            line_color=(255, 255, 255),
+            line_color=TEXT_COLOR,
         )
-        
+
+
+def draw_fixation_frame(screen, hud_font=None, hud: Optional[tuple] = None):
+    """Pre-trial fixation: same disc, guide cross and HUD as the trial screen, plus the cross."""
+    draw_task_background(screen, None, routes=False)
+    if hud_font is not None and hud is not None:
+        draw_hud(screen, hud_font, *hud)
+    draw_fixation_cross(screen, (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2), size=FIX_SIZE, thickness=FIX_THICKNESS)
+
+
+def draw_feedback_frame(screen, font, feedback_font, msg: Optional[str], hud: Optional[tuple] = None):
+    """Feedback (or blank 'Press any key') on the same disc / HUD; one grey for every outcome."""
+    draw_task_background(screen, None, routes=False)
+    if hud is not None:
+        draw_hud(screen, font, *hud)
+    prompt = "Press any key to continue"
+    if msg is None:
+        draw_text(screen, font, prompt, TEXT_COLOR, (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2))
+        return
+    msg_h = feedback_font.get_linesize()
+    prompt_h = font.get_linesize()
+    gap = int(max(6, 0.6 * prompt_h))
+    top_y = (SCREEN_HEIGHT - (msg_h + gap + prompt_h)) // 2
+    draw_text(screen, feedback_font, msg, CORRECT_COLOR, (SCREEN_WIDTH // 2, top_y + msg_h // 2))
+    draw_text(screen, font, prompt, TEXT_COLOR, (SCREEN_WIDTH // 2, top_y + msg_h + gap + prompt_h // 2))
+
+
+def draw_trial_frame(screen, font, info_font, trial: TrialSpec, *, trial_idx: int, total_trials: int,
+                     elapsed: float, aid_label_font, aid_font, show_aid: bool, show_masked_banner: bool,
+                     drt_flash_on: bool = False) -> Dict[str, Any]:
+    """One response-window frame: radar, aircraft, probes, data blocks, aid banner, HUD."""
+    elapsed = max(0.0, float(elapsed))
+    x1 = trial.pos1_start_x + trial.vel1_x * elapsed
+    y1 = trial.pos1_start_y + trial.vel1_y * elapsed
+    x2 = trial.pos2_start_x + trial.vel2_x * elapsed
+    y2 = trial.pos2_start_y + trial.vel2_y * elapsed
+    speed_label1, speed_label2 = speed_labels(trial)
+
+    context_id = trial.context_id
+    border_color = (255, 0, 0) if context_id == 1 else (0, 0, 255) if context_id == 2 else None
+    guide_x, guide_y = draw_task_background(screen, trial, routes=True, border_color=border_color)
+    cx, cy = SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2
+    if drt_flash_on:
+        pygame.draw.circle(screen, FLASH_COLOR, (int(cx), int(cy)), SCREEN_HEIGHT // 2, max(1, ui(12)))
+    if SHOW_DOMS_OVERLAY:
+        draw_doms_marker_and_label(
+            screen, info_font, trial=trial, guide_x=guide_x, guide_y=guide_y,
+            guide_min_sep=trial.guide_min_sep, doms_px=trial.min_sep, doms_nm=trial.doms_nm,
+            color=TEXT_COLOR, line_color=TEXT_COLOR,
+        )
+
+    line_w = max(1, ui(1))
+    pygame.draw.circle(screen, AC1_CIRCLE_COLOR, (int(x1), int(y1)), CIRCLE_RADIUS, line_w)
+    pygame.draw.circle(screen, AC2_CIRCLE_COLOR, (int(x2), int(y2)), CIRCLE_RADIUS, line_w)
+
+    future_dt = 60.0
+    f1 = (x1 + trial.vel1_x * future_dt, y1 + trial.vel1_y * future_dt)
+    f2 = (x2 + trial.vel2_x * future_dt, y2 + trial.vel2_y * future_dt)
+    pygame.draw.line(screen, AC1_CIRCLE_COLOR, (int(x1), int(y1)), (int(f1[0]), int(f1[1])), line_w)
+    pygame.draw.line(screen, AC2_CIRCLE_COLOR, (int(x2), int(y2)), (int(f2[0]), int(f2[1])), line_w)
+    tip_radius = max(1, ui(2))
+    pygame.draw.circle(screen, PROBE_TIP_COLOR, (int(f1[0]), int(f1[1])), tip_radius, 0)
+    pygame.draw.circle(screen, PROBE_TIP_COLOR, (int(f2[0]), int(f2[1])), tip_radius, 0)
+
+    diag = info_box_offset()
+    auto_label = None
+    if show_aid and AUTOMATION_IN_INFOBOX:
+        auto_label = str(trial.automation)
+    box1_rect = draw_info_box(screen, info_font, trial.callsign1, speed_label1, (x1 + diag, y1 - diag),
+                              auto_text=auto_label)
+    box2_rect = draw_info_box(screen, info_font, trial.callsign2, speed_label2, (x2 + diag, y2 - diag),
+                              auto_text=auto_label)
+
+    def leader(color, circle_pos, box_rect):
+        x0, y0 = circle_pos
+        x1c, y1c = box_rect.topleft          # anchor to the data block's top-left corner
+        vx, vy = x1c - x0, y1c - y0
+        dist = math.hypot(vx, vy)
+        if dist <= 1e-6:
+            return
+        ux, uy = vx / dist, vy / dist
+        pad = ui(LEADER_PAD_BASE)
+        pygame.draw.line(screen, color, (int(x0 + ux * pad), int(y0 + uy * pad)),
+                         (int(x1c - ux * pad), int(y1c - uy * pad)), line_w)
+
+    leader(AC1_CIRCLE_COLOR, (x1, y1), box1_rect)
+    leader(AC2_CIRCLE_COLOR, (x2, y2), box2_rect)
+
+    aid_bottom = None
+    if show_aid:
+        aid_bottom = draw_aid_banner_top_center(screen, small_font=aid_label_font, big_font=aid_font,
+                                                label=str(trial.automation), y=ui(AID_BANNER_Y_BASE))
+    elif show_masked_banner:
+        aid_bottom = draw_aid_banner_top_center(screen, small_font=aid_label_font, big_font=aid_font,
+                                                label=str(MASKED_AID_BANNER_TEXT), y=ui(MASKED_AID_BANNER_Y))
+
+    trial_text, timer_text = hud_texts(trial_idx, total_trials, trial.deadline - elapsed)
+    timer_rect, header_rect = draw_hud(screen, font, trial_text, timer_text)
+
+    if SHOW_AOIS:
+        draw_aoi_overlay(screen, trial, elapsed, font=info_font)
+
+    return {
+        "aircraft1": (int(x1), int(y1)), "aircraft2": (int(x2), int(y2)),
+        "probe1": (int(f1[0]), int(f1[1])), "probe2": (int(f2[0]), int(f2[1])),
+        "box1_rect": box1_rect, "box2_rect": box2_rect, "timer_rect": timer_rect,
+        "header_rect": header_rect, "aid_bottom": aid_bottom, "guide_x": guide_x, "guide_y": guide_y,
+    }
+
 
 def draw_trial_frame_state(
     screen,
@@ -2390,259 +2402,20 @@ def draw_trial_frame_state(
     drt_flash_on: bool = False,
     show_automation: bool = True,
     show_masked_banner: bool = False,
-    confidence_condition: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Draw one static trial frame without running event loops or writing outputs.
-
-    confidence_condition overrides trial.confidence_condition for the
-    confidence row under the aid label (None = use the trial's own value).
-
-    This mirrors the live stimulus drawing path in run_trial() closely enough for
-    screenshot capture while keeping the experiment runtime behavior untouched.
+    Draw one static trial frame (screenshots, luminance checks) with the same
+    drawing code as the live response loop, without events, flips or writes.
     """
-    if aid_label_font is None:
-        aid_label_font = info_font
-    if aid_font is None:
-        aid_font = font
-
-    elapsed = max(0.0, float(elapsed))
-
-    x1 = float(trial.pos1_start_x) + float(trial.vel1_x) * elapsed
-    y1 = float(trial.pos1_start_y) + float(trial.vel1_y) * elapsed
-    x2 = float(trial.pos2_start_x) + float(trial.vel2_x) * elapsed
-    y2 = float(trial.pos2_start_y) + float(trial.vel2_y) * elapsed
-
-    fl1 = int(trial.ac1_fl)
-    fl2 = int(trial.ac2_fl)
-    speed_label1 = f"{fl1}>{fl1} {trial.ac1_speed:.0f}"
-    speed_label2 = f"{fl2}>{fl2} {trial.ac2_speed:.0f}"
-
-    context_id = trial.context_id
-    if context_id == 1:
-        border_color = (255, 0, 0)
-    elif context_id == 2:
-        border_color = (0, 0, 255)
-    else:
-        border_color = None
-
-    cx = SCREEN_WIDTH / 2
-    cy = SCREEN_HEIGHT / 2
-
-    screen.fill(BG_COLOR)
-
-    big_radius = SCREEN_HEIGHT // 2
-    pygame.draw.circle(
-        screen,
-        BG_CIRCLE_COLOR,
-        (int(cx), int(cy)),
-        big_radius,
-        0,
-    )
-
-    pygame.draw.line(
-        screen,
-        ROUTE_COLOR,
-        (int(trial.route1_start_x), int(trial.route1_start_y)),
-        (int(trial.route1_end_x), int(trial.route1_end_y)),
-        max(1, ui(1)),
-    )
-    pygame.draw.line(
-        screen,
-        ROUTE_COLOR,
-        (int(trial.route2_start_x), int(trial.route2_start_y)),
-        (int(trial.route2_end_x), int(trial.route2_end_y)),
-        max(1, ui(1)),
-    )
-
-    if border_color is not None:
-        pygame.draw.rect(
-            screen,
-            border_color,
-            screen.get_rect(),
-            max(1, ui(8)),
-        )
-
-    if drt_flash_on:
-        pygame.draw.circle(
-            screen,
-            FLASH_COLOR,
-            (int(cx), int(cy)),
-            big_radius,
-            max(1, ui(12)),
-        )
-
-    guide_x = int(GUIDE_MARGIN + trial.guide_min_sep)
-    guide_y = SCREEN_HEIGHT // 2
-    draw_guide_cross(screen, guide_x, guide_y, trial.guide_min_sep)
-
-    if SHOW_DOMS_OVERLAY:
-        draw_doms_marker_and_label(
-            screen,
-            info_font,
-            trial=trial,
-            guide_x=guide_x,
-            guide_y=guide_y,
-            guide_min_sep=trial.guide_min_sep,
-            doms_px=trial.min_sep,
-            doms_nm=trial.doms_nm,
-            color=TEXT_COLOR,
-            line_color=(255, 255, 255),
-        )
-
-    pygame.draw.circle(
-        screen,
-        AC1_CIRCLE_COLOR,
-        (int(x1), int(y1)),
-        CIRCLE_RADIUS,
-        max(1, ui(1)),
-    )
-    pygame.draw.circle(
-        screen,
-        AC2_CIRCLE_COLOR,
-        (int(x2), int(y2)),
-        CIRCLE_RADIUS,
-        max(1, ui(1)),
-    )
-
-    future_dt = 60.0
-    f1_x = x1 + float(trial.vel1_x) * future_dt
-    f1_y = y1 + float(trial.vel1_y) * future_dt
-    f2_x = x2 + float(trial.vel2_x) * future_dt
-    f2_y = y2 + float(trial.vel2_y) * future_dt
-
-    pygame.draw.line(
-        screen,
-        AC1_CIRCLE_COLOR,
-        (int(x1), int(y1)),
-        (int(f1_x), int(f1_y)),
-        max(1, ui(1)),
-    )
-    pygame.draw.line(
-        screen,
-        AC2_CIRCLE_COLOR,
-        (int(x2), int(y2)),
-        (int(f2_x), int(f2_y)),
-        max(1, ui(1)),
-    )
-
-    tip_radius = max(1, ui(2))
-    pygame.draw.circle(screen, (255, 255, 255), (int(f1_x), int(f1_y)), tip_radius, 0)
-    pygame.draw.circle(screen, (255, 255, 255), (int(f2_x), int(f2_y)), tip_radius, 0)
-
-    box_offset = ui(80)
-    diag = box_offset / math.sqrt(2.0)
-
-    box1_tl = (x1 + diag, y1 - diag)
-    box2_tl = (x2 + diag, y2 - diag)
-
-    auto_label1 = None
-    auto_label2 = None
+    aid_label_font = info_font if aid_label_font is None else aid_label_font
+    aid_font = font if aid_font is None else aid_font
     auto_delay = trial.auto_delay if trial.auto_delay is not None else 0.0
-    show_visible_aid = (
-        bool(show_automation)
-        and (trial.automation is not None)
-        and elapsed >= max(0.0, float(auto_delay))
-    )
-    if show_visible_aid and AUTOMATION_IN_INFOBOX:
-        auto_label1 = str(trial.automation)
-        auto_label2 = str(trial.automation)
-
-    box1_rect = draw_info_box(
-        screen,
-        info_font,
-        trial.callsign1,
-        speed_label1,
-        box1_tl,
-        auto_text=auto_label1,
-        fg=INFOBOX_COLOR,
-    )
-    box2_rect = draw_info_box(
-        screen,
-        info_font,
-        trial.callsign2,
-        speed_label2,
-        box2_tl,
-        auto_text=auto_label2,
-        fg=INFOBOX_COLOR,
-    )
-
-    def draw_middle_connector(color, circle_pos, box_rect):
-        x0, y0 = circle_pos
-        x1c, y1c = box_rect.topleft
-
-        vx = x1c - x0
-        vy = y1c - y0
-        dist = math.hypot(vx, vy)
-        if dist <= 1e-6:
-            return
-
-        ux = vx / dist
-        uy = vy / dist
-        start_pad = ui(16)
-        end_pad = ui(16)
-
-        start_x = x0 + ux * start_pad
-        start_y = y0 + uy * start_pad
-        end_x = x1c - ux * end_pad
-        end_y = y1c - uy * end_pad
-
-        pygame.draw.line(
-            screen,
-            color,
-            (int(start_x), int(start_y)),
-            (int(end_x), int(end_y)),
-            max(1, ui(1)),
-        )
-
-    draw_middle_connector(AC1_CIRCLE_COLOR, (x1, y1), box1_rect)
-    draw_middle_connector(AC2_CIRCLE_COLOR, (x2, y2), box2_rect)
-
-    aid_bottom = None
-    if show_visible_aid:
-        aid_bottom = draw_aid_banner_top_center(
-            screen,
-            small_font=aid_label_font,
-            big_font=aid_font,
-            label=str(trial.automation),
-            y=ui(20),
-            confidence_state=confidence_display_state(trial, confidence_condition),
-        )
-    elif show_masked_banner:
-        aid_bottom = draw_aid_banner_top_center(
-            screen,
-            small_font=aid_label_font,
-            big_font=aid_font,
-            label=str(MASKED_AID_BANNER_TEXT),
-            y=ui(MASKED_AID_BANNER_Y),
-        )
-
-    corner_pad = ui(16)
-    header_text = f"Trial {trial_idx + 1}/{total_trials}"
-    header_surf = font.render(header_text, True, TEXT_COLOR)
-    header_rect = header_surf.get_rect()
-    header_rect.topright = (SCREEN_WIDTH - corner_pad, corner_pad)
-    screen.blit(header_surf, header_rect)
-
-    timer_text = f"{max(0.0, trial.deadline - elapsed):4.1f}s"
-    timer_surf = font.render(timer_text, True, TEXT_COLOR)
-    timer_rect = timer_surf.get_rect()
-    timer_rect.topleft = (corner_pad, corner_pad)
-    screen.blit(timer_surf, timer_rect)
-
-    return {
-        "aircraft1": (int(x1), int(y1)),
-        "aircraft2": (int(x2), int(y2)),
-        "probe1": (int(f1_x), int(f1_y)),
-        "probe2": (int(f2_x), int(f2_y)),
-        "box1_rect": box1_rect,
-        "box2_rect": box2_rect,
-        "timer_rect": timer_rect,
-        "header_rect": header_rect,
-        "aid_bottom": aid_bottom,
-        "guide_x": guide_x,
-        "guide_y": guide_y,
-    }
+    show_aid = (bool(show_automation) and trial.automation is not None
+                and float(elapsed) >= max(0.0, float(auto_delay)))
+    return draw_trial_frame(screen, font, info_font, trial, trial_idx=trial_idx, total_trials=total_trials,
+                            elapsed=elapsed, aid_label_font=aid_label_font, aid_font=aid_font,
+                            show_aid=show_aid, show_masked_banner=bool(show_masked_banner) and not show_aid,
+                            drt_flash_on=drt_flash_on)
 
 
 def draw_instruction_line(screen, font, line, y, default_color=TEXT_COLOR):
@@ -3242,9 +3015,9 @@ def get_postblock_slider_items(block_name: str):
     """
     name = str(block_name).strip().upper()
 
-    if name == "CALIBRATION":
+    if name in ("CALIBRATION", "MANUAL"):
         return SLIDER_ITEMS_MANUAL
-    if name in MAIN_BLOCK_NAMES:
+    if name in ("AUTOMATION1", "AUTOMATION2"):
         return SLIDER_ITEMS_AUTOMATION
     return []
 
@@ -3626,17 +3399,25 @@ SHOW_INTERTRIAL_BLANK   = True   # blank "Press any key" screen when outcome is 
 def run_intertrial_screen(screen, clock, font, feedback_font,
                           *,
                           outcome: Optional[str],
-                          is_conflict: Optional[bool] = None) -> Dict[str, Any]:
+                          is_conflict: Optional[bool] = None,
+                          hud: Optional[tuple] = None,
+                          clock_fn: Optional[Callable[[], float]] = None) -> Dict[str, Any]:
     """
     Inter-trial screen with a single keypress to continue.
 
-    If outcome is None -> blank screen with only:
-        "Press any key to continue"
-
-    If outcome is "correct"/"incorrect"/"too_slow" -> show the existing feedback text.
+    Drawn on the same radar disc and HUD as the trial screen (pupil-ready display).
+    outcome None -> only "Press any key to continue"; "correct" / "incorrect" /
+    "too_slow" -> the feedback word, in the same grey for every outcome.
+    Returns {"quit": bool, "onset_s": GetSecs after the first flip (clock_fn)}.
     """
+    clock_fn = clock_fn or time.perf_counter
     min_show_s = MIN_SCREEN_TIME_MS / 1000.0
     start_time = time.perf_counter()
+    if outcome is None:
+        msg = None
+    else:
+        msg = {"too_slow": "TOO SLOW", "correct": "CORRECT"}.get(outcome, "INCORRECT")
+    onset_s = None
 
     while True:
         clock.tick(FPS)
@@ -3646,76 +3427,33 @@ def run_intertrial_screen(screen, clock, font, feedback_font,
                 pass  # ignore window close button
             if event.type == pygame.KEYDOWN:
                 if is_hard_quit_event(event):
-                    return {"quit": True}
+                    return {"quit": True, "onset_s": onset_s}
 
                 if (time.perf_counter() - start_time) >= min_show_s:
-                    return {"quit": False}
+                    return {"quit": False, "onset_s": onset_s}
 
-        screen.fill(BG_COLOR)
-
-        # ---- Blank variant ----
-        if outcome is None:
-            draw_text(
-                screen,
-                font,
-                "Press any key to continue",
-                TEXT_COLOR,
-                (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2),
-            )
-            pygame.display.flip()
-            continue
-
-        # ---- Outcome variant ----
-        if outcome == "too_slow":
-            msg = "TOO SLOW"
-            msg_color = TOO_SLOW_COLOR
-        elif outcome == "correct":
-            msg = "CORRECT"
-            msg_color = CORRECT_COLOR
-        else:
-            msg = "INCORRECT"
-            msg_color = INCORRECT_COLOR
-
-        prompt = "Press any key to continue"
-
-        # Use font metrics so spacing scales naturally with your font sizes
-        msg_h = feedback_font.get_linesize()
-        prompt_h = font.get_linesize()
-        gap = int(max(6, 0.6 * prompt_h))   # tuned; scales with UI
-
-        # Center the two-line stack vertically
-        total_h = msg_h + gap + prompt_h
-        top_y = (SCREEN_HEIGHT - total_h) // 2
-
-        # Large feedback word
-        draw_text(
-            screen,
-            feedback_font,
-            msg,
-            msg_color,
-            (SCREEN_WIDTH // 2, top_y + msg_h // 2),
-        )
-
-        # Smaller prompt underneath
-        draw_text(
-            screen,
-            font,
-            prompt,
-            TEXT_COLOR,
-            (SCREEN_WIDTH // 2, top_y + msg_h + gap + prompt_h // 2),
-        )
-
+        draw_feedback_frame(screen, font, feedback_font, msg, hud=hud)
         pygame.display.flip()
+        if onset_s is None:
+            onset_s = clock_fn()
 
 
 def run_pretrial_fixation(screen,
                           clock,
-                          duration_ms: int = FIXATION_DURATION_MS):
+                          duration_ms: int = FIXATION_DURATION_MS,
+                          *,
+                          hud_font=None,
+                          hud: Optional[tuple] = None,
+                          clock_fn: Optional[Callable[[], float]] = None):
     """
-    Show a plain pre-trial fixation cross (no radar, no HUD).
+    Pre-trial fixation cross on the trial screen's radar disc, guide cross and HUD
+    (only the cross differs from the trial's static elements).
+    Returns {"quit": bool, "onset_s": GetSecs after the first flip (clock_fn)}.
     """
+    clock_fn = clock_fn or time.perf_counter
     duration_s = max(0, int(duration_ms)) / 1000.0
     start = time.perf_counter()
+    onset_s = None
 
     while True:
         clock.tick(FPS)
@@ -3725,25 +3463,18 @@ def run_pretrial_fixation(screen,
                 pass  # ignore window close button
             if event.type == pygame.KEYDOWN:
                 if is_hard_quit_event(event):
-                    return {"quit": True}
+                    return {"quit": True, "onset_s": onset_s}
                 # ignore other keys
 
         if (time.perf_counter() - start) >= duration_s:
             break
 
-        # ---- Plain background only ----
-        screen.fill(BG_COLOR)
-
-        draw_fixation_cross(
-            screen,
-            (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2),
-            size=FIX_SIZE,
-            thickness=FIX_THICKNESS
-        )
-
+        draw_fixation_frame(screen, hud_font, hud)
         pygame.display.flip()
+        if onset_s is None:
+            onset_s = clock_fn()
 
-    return {"quit": False}
+    return {"quit": False, "onset_s": onset_s}
 
 
 def show_block_feedback(screen, clock, font, results: List[Dict[str, Any]], block_name: str):
@@ -3914,258 +3645,14 @@ def show_block_feedback(screen, clock, font, results: List[Dict[str, Any]], bloc
 
 def draw_response_frame(screen, font, info_font, trial, trial_idx, total_trials,
                         elapsed, auto_delay, flash_on, aid_label_font, aid_font):
-    """Original live geometry and overlays; no clock, events, flip, or writes."""
-    # Position is determined by time since the first aircraft flip.
-    x1 = trial.pos1_start_x + trial.vel1_x * elapsed
-    y1 = trial.pos1_start_y + trial.vel1_y * elapsed
-    x2 = trial.pos2_start_x + trial.vel2_x * elapsed
-    y2 = trial.pos2_start_y + trial.vel2_y * elapsed
+    """Live response-window frame; no clock, events, flip, or writes.
 
-    vel1_x, vel1_y = trial.vel1_x, trial.vel1_y
-    vel2_x, vel2_y = trial.vel2_x, trial.vel2_y
-
-    fl1 = int(trial.ac1_fl)
-    fl2 = int(trial.ac2_fl)
-    sp1 = trial.ac1_speed
-    sp2 = trial.ac2_speed
-
-    speed_label1 = f"{fl1}>{fl1} {sp1:.0f}"
-    speed_label2 = f"{fl2}>{fl2} {sp2:.0f}"
-
-
-    context_id = trial.context_id
-    if context_id == 1:
-        border_color = (255, 0, 0)
-    elif context_id == 2:
-        border_color = (0, 0, 255)
-    else:
-        border_color = None
-
-    cx = SCREEN_WIDTH / 2
-    cy = SCREEN_HEIGHT / 2
-
-    screen.fill(BG_COLOR)
-
-    big_radius = SCREEN_HEIGHT // 2
-    pygame.draw.circle(
-        screen,
-        BG_CIRCLE_COLOR,
-        (int(cx), int(cy)),
-        big_radius,
-        0,
-    )
-
-    pygame.draw.line(
-        screen,
-        ROUTE_COLOR,
-        (int(trial.route1_start_x), int(trial.route1_start_y)),
-        (int(trial.route1_end_x),   int(trial.route1_end_y)),
-        1,
-    )
-
-    pygame.draw.line(
-        screen,
-        ROUTE_COLOR,
-        (int(trial.route2_start_x), int(trial.route2_start_y)),
-        (int(trial.route2_end_x),   int(trial.route2_end_y)),
-        1,
-    )
-
-    if border_color is not None:
-        pygame.draw.rect(
-            screen,
-            border_color,
-            screen.get_rect(),
-            8
-        )
-
-    if flash_on:
-        pygame.draw.circle(
-            screen,
-            FLASH_COLOR,
-            (int(cx), int(cy)),
-            big_radius,
-            12
-        )
-
-    guide_x = int(GUIDE_MARGIN + trial.guide_min_sep)
-    guide_y = SCREEN_HEIGHT // 2
-    draw_guide_cross(screen, guide_x, guide_y, trial.guide_min_sep)
-
-    if SHOW_DOMS_OVERLAY:
-        draw_doms_marker_and_label(
-            screen,
-            info_font,
-            trial=trial,
-            guide_x=guide_x,
-            guide_y=guide_y,
-            guide_min_sep=trial.guide_min_sep,
-            doms_px=trial.min_sep,
-            doms_nm=trial.doms_nm,
-            color=TEXT_COLOR,
-            line_color=(255, 255, 255),
-        )
-
-    pygame.draw.circle(
-        screen,
-        AC1_CIRCLE_COLOR,
-        (int(x1), int(y1)),
-        CIRCLE_RADIUS,
-        ui(1),
-    )
-    pygame.draw.circle(
-        screen,
-        AC2_CIRCLE_COLOR,
-        (int(x2), int(y2)),
-        CIRCLE_RADIUS,
-        ui(1),
-    )
-
-    future_dt = 60.0
-    f1_x = x1 + vel1_x * future_dt
-    f1_y = y1 + vel1_y * future_dt
-    f2_x = x2 + vel2_x * future_dt
-    f2_y = y2 + vel2_y * future_dt
-
-    pygame.draw.line(
-        screen,
-        AC1_CIRCLE_COLOR,
-        (int(x1), int(y1)),
-        (int(f1_x), int(f1_y)),
-        ui(1),
-    )
-    pygame.draw.line(
-        screen,
-        AC2_CIRCLE_COLOR,
-        (int(x2), int(y2)),
-        (int(f2_x), int(f2_y)),
-        ui(1),
-    )
-
-    tip_radius = ui(2)
-    pygame.draw.circle(
-        screen,
-        (255, 255, 255),
-        (int(f1_x), int(f1_y)),
-        tip_radius,
-        0,
-    )
-    pygame.draw.circle(
-        screen,
-        (255, 255, 255),
-        (int(f2_x), int(f2_y)),
-        tip_radius,
-        0,
-    )
-
-    # Info boxes + connectors
-    box_offset = ui(80)
-    diag = box_offset / math.sqrt(2.0)
-
-    box1_tl = (x1 + diag, y1 - diag)
-    box2_tl = (x2 + diag, y2 - diag)
-
-    auto_label1 = None
-    auto_label2 = None
-    if AUTOMATION_ON and AUTOMATION_IN_INFOBOX and (trial.automation is not None) and (elapsed >= auto_delay):
-        auto_label1 = str(trial.automation)
-        auto_label2 = str(trial.automation)
-
-    box1_rect = draw_info_box(
-        screen,
-        info_font,
-        trial.callsign1,
-        speed_label1,
-        box1_tl,
-        auto_text=auto_label1,
-        fg=INFOBOX_COLOR,
-    )
-
-    box2_rect = draw_info_box(
-        screen,
-        info_font,
-        trial.callsign2,
-        speed_label2,
-        box2_tl,
-        auto_text=auto_label2,
-        fg=INFOBOX_COLOR,
-    )
-
-    def draw_middle_connector(color, circle_pos, box_rect):
-        x0, y0 = circle_pos
-        x1c, y1c = box_rect.topleft   # anchor to top-left corner of the info box
-
-        vx = x1c - x0
-        vy = y1c - y0
-        dist = math.hypot(vx, vy)
-
-        if dist <= 1e-6:
-            return
-
-        ux = vx / dist
-        uy = vy / dist
-
-        # scaled padding away from the aircraft circle and box corner
-        start_pad = ui(16)
-        end_pad   = ui(16)
-
-        start_x = x0 + ux * start_pad
-        start_y = y0 + uy * start_pad
-        end_x   = x1c - ux * end_pad
-        end_y   = y1c - uy * end_pad
-
-        pygame.draw.line(
-            screen,
-            color,
-            (int(start_x), int(start_y)),
-            (int(end_x), int(end_y)),
-            max(1, ui(1)),
-        )
-
-    circle1_pos = (x1, y1)
-    circle2_pos = (x2, y2)
-
-    draw_middle_connector(AC1_CIRCLE_COLOR, circle1_pos, box1_rect)
-    draw_middle_connector(AC2_CIRCLE_COLOR, circle2_pos, box2_rect)
-
-    # --- Aid banner (top-centre) ---
-    if AUTOMATION_ON and (trial.automation is not None) and (elapsed >= auto_delay):
-        # Aided blocks: label plus confidence row (bar + number, or masked)
-        draw_aid_banner_top_center(
-            screen,
-            small_font=aid_label_font,
-            big_font=aid_font,
-            label=str(trial.automation),
-            y=ui(20),
-            confidence_state=confidence_display_state(trial),
-        )
-
-    elif MASKED_AID_BANNER_ON:
-        # MANUAL masked banner (drawing-only; does not touch trial.automation)
-        draw_aid_banner_top_center(
-            screen,
-            small_font=aid_label_font,
-            big_font=aid_font,
-            label=str(MASKED_AID_BANNER_TEXT),
-            y=ui(MASKED_AID_BANNER_Y)
-        )
-
-    # Progress counter
-    corner_pad = ui(16)
-    header_text = f"Trial {trial_idx + 1}/{total_trials}"
-    header_surf = font.render(header_text, True, TEXT_COLOR)
-    header_rect = header_surf.get_rect()
-    header_rect.topright = (SCREEN_WIDTH - corner_pad, corner_pad)
-    screen.blit(header_surf, header_rect)
-
-    # Countdown timer
-    remaining = max(0.0, trial.deadline - elapsed)
-    timer_text = f"{remaining:4.1f}s"
-    timer_surf = font.render(timer_text, True, TEXT_COLOR)
-    timer_rect = timer_surf.get_rect()
-    timer_rect.topleft = (corner_pad, corner_pad)
-    screen.blit(timer_surf, timer_rect)
-
+    Positions are determined by the time since the first aircraft flip."""
+    show_aid = bool(AUTOMATION_ON and (trial.automation is not None) and (elapsed >= auto_delay))
+    draw_trial_frame(screen, font, info_font, trial, trial_idx=trial_idx, total_trials=total_trials,
+                     elapsed=elapsed, aid_label_font=aid_label_font, aid_font=aid_font,
+                     show_aid=show_aid, show_masked_banner=bool(MASKED_AID_BANNER_ON) and not show_aid,
+                     drt_flash_on=flash_on)
 
 
 def response_keymap(has_pm_design=False):
@@ -4200,24 +3687,57 @@ def _trial_quit_requested():
     return any(is_hard_quit_event(e) for e in pygame.event.get())
 
 
+def _trial_result_code(outcome: str) -> int:
+    return {"correct": 1, "incorrect": 0}.get(outcome, -1)
+
+
+def _et_trial_vars(trial: TrialSpec, et_context: Dict[str, Any], response: str, rt, outcome: str,
+                   aoi_fields: Dict[str, Any]) -> List[tuple]:
+    aided = trial.automation is not None
+    rel = AUTOMATION_ACC if aided else "NA"
+    return [
+        ("block", et_context.get("block", "")),
+        ("block_idx", et_context.get("block_idx", "")),
+        ("trial", et_context.get("trial_idx", "")),
+        ("condition", et_context.get("condition", "")),
+        ("reliability", rel),
+        ("is_conflict", int(trial.is_conflict)),
+        ("aid_label", trial.automation if aided else "NONE"),
+        ("aid_correct", (1 - int(trial.auto_fail)) if aided and trial.auto_fail is not None else "NA"),
+        ("response", response),
+        ("rt_ms", "NA" if rt is None else f"{rt * 1000.0:.3f}"),
+        ("outcome", outcome),
+        ("DOMS", trial.doms_nm),
+        # Exact padded AOIs at onset (px; px/s), as in the CSV: IAREA rectangles are whole
+        # pixels and static, so the moving aircraft AOIs are recoverable only from these.
+        *[(f"aoi_{name.lower()}_{part}", aoi_fields.get(f"aoi_{name.lower()}_{part}", ""))
+          for name in AOI_NAMES for part in ("x", "y", "w", "h", "vx", "vy")],
+    ]
+
+
 def run_trial(screen, clock, font, info_font, feedback_font, 
               trial: TrialSpec, trial_idx: int, total_trials: int,
               has_pm_design: bool, drt_enabled: bool,
               aid_label_font=None, aid_font=None,
               intertrial_every: int = INTERTRIAL_QUESTION_EVERY,
               intertrial_item: Dict[str, str] = INTERTRIAL_QUESTION_ITEM,
-              run_ts: Optional[str] = None, timing=None) -> Dict[str, Any]:
+              run_ts: Optional[str] = None, timing=None,
+              tracker=None, et_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Runs a single trial and returns a result dict.
 
-    BEHAVIOUR:
-      - If trial.auto_delay < 0 and trial.automation is not None:
-          * Show the automation banner TOP-CENTRE ONLY for abs(auto_delay) seconds
-            BEFORE aircraft stimulus onset.
-          * RT is always measured from aircraft stimulus onset (not from the pre-cue).
-          * During stimulus, automation banner is shown immediately (auto_delay treated as 0.0).
-            (If you want it to disappear once stimulus begins, set auto_delay = float("inf") below.)
-      - If trial.auto_delay >= 0: unchanged (banner appears after that many seconds from stimulus onset).
+    Eye tracking (tracker; NullTracker when None): TRIALID and start_recording
+    (with ~100 ms pre-roll) before the fixation cross, FIXATION_ONSET, STIM_ONSET
+    at the first response-eligible flip ("<offset_ms> STIM_ONSET", the only
+    message sent inside the response window, after the onset timestamp exists),
+    then RESPONSE / TIMEOUT (offset from the key timestamp / deadline),
+    FEEDBACK_ONSET, then the !V IAREA rectangles (offset to onset) and !V
+    TRIAL_VARs (incl. the exact moving AOIs), TRIAL_RESULT and stop_recording
+    after feedback. No blocking tracker call happens between the
+    onset timestamp and the response or deadline.
+
+    Negative trial.auto_delay (not used in this design) shows the aid banner
+    before stimulus onset for abs(auto_delay) s; RT is always from stimulus onset.
     """
     if timing is None:
         keys = set(response_keymap(has_pm_design))
@@ -4227,13 +3747,19 @@ def run_trial(screen, clock, font, info_font, feedback_font,
             return run_trial(screen, clock, font, info_font, feedback_font,
                              trial, trial_idx, total_trials, has_pm_design, drt_enabled,
                              aid_label_font, aid_font, intertrial_every, intertrial_item,
-                             run_ts, timing=owned_timing)
+                             run_ts, timing=owned_timing, tracker=tracker, et_context=et_context)
     pygame.key.set_repeat()
     if aid_label_font is None:
         aid_label_font = info_font
     if aid_font is None:
         aid_font = font
-        
+    tracker = tracker if tracker is not None else NullTracker(clock_fn=timing.now)
+    et_context = dict(et_context or {})
+    trialid = str(et_context.get("trialid") or f"T{trial_idx + 1}")
+    if trial.aois is None:
+        trial.aois = compute_trial_aois(trial)
+    aoi_fields = aoi_result_fields(trial)
+
     auto_delay = trial.auto_delay if trial.auto_delay is not None else 0.0
 
     context_id = trial.context_id
@@ -4246,16 +3772,33 @@ def run_trial(screen, clock, font, info_font, feedback_font,
 
     cx = SCREEN_WIDTH / 2
     cy = SCREEN_HEIGHT / 2
+    hud_start = hud_texts(trial_idx, total_trials, trial.deadline)
+
+    def abort():
+        tracker.message("TRIAL_ABORTED")
+        if tracker.recording:
+            tracker.stop_recording()
+        return {"quit": True}
+
+    # ---------------- EYE TRACKER: trial start (blocking calls are allowed here) ----------
+    tracker.message(f"TRIALID {trialid}")
+    tracker.start_recording()
+    clock_pair = tracker.clock_pair()
 
     # ---------------- PRE-TRIAL FIXATION ----------------
     if FIXATION_ON and FIXATION_DURATION_MS > 0:
         fx = run_pretrial_fixation(
             screen,
             clock,
-            duration_ms=FIXATION_DURATION_MS
+            duration_ms=FIXATION_DURATION_MS,
+            hud_font=font,
+            hud=hud_start,
+            clock_fn=timing.now,
         )
         if isinstance(fx, dict) and fx.get("quit"):
-            return {"quit": True}
+            return abort()
+        fix_onset = fx.get("onset_s") if isinstance(fx, dict) else None
+        tracker.message("FIXATION_ONSET", None if fix_onset is None else timing.now() - fix_onset)
 
     # ---------------- PRE-STIM AUTOMATION (negative delay) ----------------
     # If auto_delay < 0: show the top-centre banner BEFORE stimulus for abs(auto_delay) seconds.
@@ -4275,88 +3818,104 @@ def run_trial(screen, clock, font, info_font, feedback_font,
                     pass  # ignore window close button
                 if event.type == pygame.KEYDOWN:
                     if is_hard_quit_event(event):
-                        return {"quit": True}
+                        return abort()
                     # Ignore all task responses during pre-cue
 
-            # draw blank radar scaffold (no aircraft)
             draw_blank_radar(screen, trial, cx, cy, border_color=border_color)
-
-            # TOP-CENTRE automation banner
             draw_aid_banner_top_center(
                 screen,
                 small_font=aid_label_font,
                 big_font=aid_font,
                 label=str(trial.automation),
-                y=ui(20),
-                confidence_state=confidence_display_state(trial),
+                y=ui(AID_BANNER_Y_BASE),
             )
-
+            draw_hud(screen, font, *hud_start)
             pygame.display.flip()
 
         # After pre-cue, show automation immediately during stimulus (explicit)
         auto_delay = 0.0
 
-        # If you instead want it to DISAPPEAR during stimulus, use:
-        # auto_delay = float("inf")
-
     # Acquisition begins before first-frame preparation. Never flush after onset.
+    quit_requested = False
+    window_stats: Dict[str, Any] = {"et_msg_max_send_ms": "", "et_n_msgs_in_window": 0}
+    response_key = ""
     with timing.trial(response_keymap(has_pm_design)) as responses:
         flashes = FlashResponses(responses.start_s, responses.held_keys, timing.backend_version)
         if _trial_quit_requested():
-            return {"quit": True}
-        draw_response_frame(screen, font, info_font, trial, trial_idx, total_trials,
-                            0.0, auto_delay, False, aid_label_font, aid_font)
-        pygame.display.flip()
-        responses.mark_onset(timing.now(), trial.deadline)
-        flip_stats = FlipStats(_response_frame_period_s())
-        flip_stats.add(responses.onset_s)
-        next_flash_s = responses.onset_s + sample_drt_flash_interval() if drt_enabled else None
-        flash_on = False
-        flash_off_s = None
-
-        while True:
-            if _trial_quit_requested():
-                return {"quit": True}
-            # A fence BEFORE draining avoids expiring a window while an event
-            # stamped before its deadline is waiting in the native queue.
-            fence_s = timing.now()
-            events = timing.drain()
-            responses.consume(events)
-            responses.expire(fence_s)
-            if drt_enabled:
-                end_s = (responses.response_event.timestamp_s if responses.response_event
-                         else responses.deadline_s)
-                flashes.consume(events, end_s=end_s)
-            if responses.response is not None:
-                break
-
-            _pace_response_frame(clock)
-            now_s = timing.now()
-            new_flash = drt_enabled and not flash_on and now_s >= next_flash_s
-            if new_flash:
-                flash_on = True
-            elif flash_on and now_s >= flash_off_s:
-                flash_on = False
-                next_flash_s = now_s + sample_drt_flash_interval()
-
+            quit_requested = True
+        else:
             draw_response_frame(screen, font, info_font, trial, trial_idx, total_trials,
-                                now_s - responses.onset_s, auto_delay, flash_on,
-                                aid_label_font, aid_font)
+                                0.0, auto_delay, False, aid_label_font, aid_font)
             pygame.display.flip()
-            flip_s = timing.now()
-            flip_stats.add(flip_s)
-            if new_flash:
-                visible_s = flip_s
-                flashes.add_flash(visible_s)
-                flash_off_s = visible_s + FLASH_DURATION
+            responses.mark_onset(timing.now(), trial.deadline)
+            # ---- response window: onset timestamp exists; non-blocking messages only ----
+            tracker.begin_response_window(responses.onset_s)
+            try:
+                tracker.message(f"STIM_ONSET {trialid}", timing.now() - responses.onset_s)
+                flip_stats = FlipStats(_response_frame_period_s())
+                flip_stats.add(responses.onset_s)
+                next_flash_s = responses.onset_s + sample_drt_flash_interval() if drt_enabled else None
+                flash_on = False
+                flash_off_s = None
 
-        timing_record = responses.result()
-        flash_record = flashes.export(responses.onset_s)
-        flip_record = flip_stats.result()
+                while True:
+                    if _trial_quit_requested():
+                        quit_requested = True
+                        break
+                    # A fence BEFORE draining avoids expiring a window while an event
+                    # stamped before its deadline is waiting in the native queue.
+                    fence_s = timing.now()
+                    events = timing.drain()
+                    responses.consume(events)
+                    responses.expire(fence_s)
+                    if drt_enabled:
+                        end_s = (responses.response_event.timestamp_s if responses.response_event
+                                 else responses.deadline_s)
+                        flashes.consume(events, end_s=end_s)
+                    if responses.response is not None:
+                        break
+
+                    _pace_response_frame(clock)
+                    now_s = timing.now()
+                    new_flash = drt_enabled and not flash_on and now_s >= next_flash_s
+                    if new_flash:
+                        flash_on = True
+                    elif flash_on and now_s >= flash_off_s:
+                        flash_on = False
+                        next_flash_s = now_s + sample_drt_flash_interval()
+
+                    draw_response_frame(screen, font, info_font, trial, trial_idx, total_trials,
+                                        now_s - responses.onset_s, auto_delay, flash_on,
+                                        aid_label_font, aid_font)
+                    pygame.display.flip()
+                    flip_s = timing.now()
+                    flip_stats.add(flip_s)
+                    if new_flash:
+                        visible_s = flip_s
+                        flashes.add_flash(visible_s)
+                        flash_off_s = visible_s + FLASH_DURATION
+            finally:
+                window_stats = tracker.end_response_window()
+
+        if not quit_requested:
+            timing_record = responses.result()
+            flash_record = flashes.export(responses.onset_s)
+            flip_record = flip_stats.result()
+            if responses.response_event is not None:
+                response_key = str(responses.response_event.key)
+
+    if quit_requested:
+        return abort()
 
     # Native acquisition is stopped before feedback/questions or other waits.
     response = None if timing_record["response"] == "TIMEOUT" else timing_record["response"]
     rt = timing_record["rt_s"]
+    onset_s = timing_record["stimulus_onset_s"]
+    if response is None:
+        tracker.message("TIMEOUT", max(0.0, timing.now() - (onset_s + float(trial.deadline))))
+    else:
+        tracker.message(f"RESPONSE {response} {response_key}",
+                        timing.now() - timing_record["response_timestamp_s"])
 
     # ----------------- Compute outcome & feedback -------------------------
 
@@ -4397,27 +3956,36 @@ def run_trial(screen, clock, font, info_font, feedback_font,
             feedback_text = "CORRECT"
         else:
             feedback_text = "INCORRECT"
-            
+
     # ---------------- Inter-trial outcome / blank screen ------------------
-
-    if TRIAL_FEEDBACK_ON:
+    remaining = float(trial.deadline) - (rt if rt is not None else float(trial.deadline))
+    hud_end = hud_texts(trial_idx, total_trials, remaining)
+    feedback_onset = None
+    if TRIAL_FEEDBACK_ON or SHOW_INTERTRIAL_BLANK:
         it = run_intertrial_screen(
             screen, clock, font, feedback_font,
-            outcome=outcome,
-            is_conflict=bool(trial.is_conflict),
+            outcome=outcome if TRIAL_FEEDBACK_ON else None,
+            is_conflict=bool(trial.is_conflict) if TRIAL_FEEDBACK_ON else None,
+            hud=hud_end,
+            clock_fn=timing.now,
         )
         if isinstance(it, dict) and it.get("quit"):
-            return {"quit": True}
+            return abort()
+        feedback_onset = it.get("onset_s") if isinstance(it, dict) else None
+        tracker.message("FEEDBACK_ONSET", None if feedback_onset is None else timing.now() - feedback_onset)
 
-    elif SHOW_INTERTRIAL_BLANK:
-        it = run_intertrial_screen(
-            screen, clock, font, feedback_font,
-            outcome=None,
-            is_conflict=None,
-        )
-        if isinstance(it, dict) and it.get("quit"):
-            return {"quit": True}
-
+    # ---------------- EYE TRACKER: AOIs at onset and trial variables (after feedback, so they
+    # never delay it), then the trial result and stop_recording (blocking, post-roll) ----------
+    aois = trial.aois or {}
+    for i, name in enumerate(AOI_NAMES, 1):
+        if name in aois:
+            x, y, w, h = aois[name][:4]
+            tracker.message(f"!V IAREA RECTANGLE {i} {int(round(x))} {int(round(y))} "
+                            f"{int(round(x + w))} {int(round(y + h))} {name}", timing.now() - onset_s)
+    for name, value in _et_trial_vars(trial, et_context, response, rt, outcome, aoi_fields):
+        tracker.trial_var(name, value)
+    tracker.message(f"TRIAL_RESULT {_trial_result_code(outcome)}")
+    tracker.stop_recording()
 
     # --------- Optional inter-trial question ---------------
     
@@ -4465,6 +4033,10 @@ def run_trial(screen, clock, font, info_font, feedback_font,
                 )
                 pygame.display.flip()
 
+    et_onset = ""
+    if clock_pair.get("et_clock_tracker_ms", "") != "":
+        et_onset = clock_pair["et_clock_tracker_ms"] + (onset_s - clock_pair["et_clock_getsecs_s"]) * 1000.0
+
     result: Dict[str, Any] = {
         "run_timestamp": run_ts,
         "trial_idx": trial_idx + 1,
@@ -4497,6 +4069,13 @@ def run_trial(screen, clock, font, info_font, feedback_font,
         **flash_record,
         **{k: "" if timing_record[k] is None else timing_record[k] for k in AUDIT_FIELDS},
         **_display_trial_fields(flip_record),
+        "et_mode": tracker.mode,
+        "edf_file": tracker.edf_file_for_rows(),
+        "et_trialid": trialid if tracker.mode != "none" else "",
+        **clock_pair,
+        "et_onset_tracker_ms": et_onset,
+        **window_stats,
+        **aoi_fields,
         "intertrial_q_shown": int(intertrial_shown),
         "intertrial_q_resp": "" if intertrial_resp is None else intertrial_resp,
         "stair_update_idx": "" if trial.stair_update_idx is None else int(trial.stair_update_idx),
@@ -4531,16 +4110,9 @@ def run_trial(screen, clock, font, info_font, feedback_font,
     # Automation
     if trial.automation is not None:
         result["automation"] = trial.automation
-    if trial.automation is not None:
         result["aid_label"] = trial.automation
-    if trial.auto_fail is not None:
-        result["aid_correct"] = 1 - int(trial.auto_fail)
-    if trial.auto_fail is not None:
-        result["auto_fail"] = int(trial.auto_fail)
-    if trial.automation is not None:
         result["aid_accuracy_setting"] = AUTOMATION_ACC
-    if trial.automation is not None:
-        # record the nominal failure probability of the aid
+        # nominal failure probability of the aid
         result["auto_fail_prop"] = (
             float(trial.auto_fail_prop)
             if trial.auto_fail_prop is not None
@@ -4551,18 +4123,9 @@ def run_trial(screen, clock, font, info_font, feedback_font,
         aid_resp = "conflict" if str(trial.automation).upper() == "CONFLICT" else "nonconflict"
         if response in ("conflict", "nonconflict"):
             result["followed_aid"] = int(response == aid_resp)
-
-    # Aid confidence (condition logged on every aided trial; value only when shown)
-    cond = getattr(trial, "confidence_condition", None)
-    if trial.automation is not None and cond is not None:
-        cond_spec = CONFIDENCE_CONDITIONS.get(cond, {})
-        shown = bool(cond_spec.get("shown", False))
-        result["confidence_condition"] = cond
-        result["aid_confidence_shown"] = int(shown)
-        if shown and trial.aid_confidence is not None:
-            result["aid_confidence"] = int(trial.aid_confidence)
-            result["conf_target_mean"] = cond_spec.get("target_mean")
-            result["conf_target_r"] = CONFIDENCE_TARGET_R
+    if trial.auto_fail is not None:
+        result["aid_correct"] = 1 - int(trial.auto_fail)
+        result["auto_fail"] = int(trial.auto_fail)
 
     # Context
     if trial.context_id is not None:
@@ -4611,11 +4174,12 @@ class ATCLabApp:
         self.all_postblock_slider_responses: List[Dict[str, Any]] = []
         self.pilot: bool = bool(getattr(args, "pilot", False))
         self.counterbalance: Optional[Dict[str, Any]] = None
-        self.confidence_summaries: List[Dict[str, Any]] = []
         self.block_schedule: List[Dict[str, Any]] = []
+        self.eyetracking_rows: List[Dict[str, Any]] = []
+        self._et_calibrated = False
 
         # pygame.init() already called in main(), but calling again is harmless
-        pygame.display.set_caption("ATC Lab - Aid Confidence")
+        pygame.display.set_caption("ATC Lab - Eye Tracking")
 
         # One vsync-locked SCALED window (fullscreen at the desktop size), verified with
         # the PTB clock; raises DisplayTimingError unless --allow-no-vsync was given.
@@ -4639,11 +4203,11 @@ class ATCLabApp:
         self.font = pygame.font.Font(font_path, max(14, ui(24)))
         self.font_bold = pygame.font.Font(font_path, max(14, ui(24)))
         self.font_bold.set_bold(True)
-        self.aid_label_font = pygame.font.Font(font_path, max(12, ui(20)))
-        self.aid_font = pygame.font.Font(font_path, max(18, ui(32)))
+        self.aid_label_font = pygame.font.Font(font_path, max(12, ui(AID_LABEL_FONT_BASE)))
+        self.aid_font = pygame.font.Font(font_path, max(18, ui(AID_FONT_BASE)))
         self.aid_font.set_bold(True)
 
-        self.info_font = pygame.font.Font(font_path, max(10, ui(16)))
+        self.info_font = pygame.font.Font(font_path, max(10, ui(INFO_FONT_BASE)))
         self.title_font = pygame.font.Font(font_path, max(18, ui(36)))
         self.feedback_font = pygame.font.Font(font_path, max(18, ui(36)))
         self.feedback_font.set_bold(False)
@@ -4660,6 +4224,23 @@ class ATCLabApp:
 
         # optional uniqueness
         self.used_callsigns = set()
+
+        # Screen geometry -> px_per_deg (from the real surface width) -> padded AOIs.
+        global SCREEN_WIDTH_CM, VIEW_DISTANCE_CM, SHOW_AOIS
+        SCREEN_WIDTH_CM = float(getattr(args, "screen_width_cm", SCREEN_WIDTH_CM_DEFAULT))
+        VIEW_DISTANCE_CM = float(getattr(args, "view_distance_cm", VIEW_DISTANCE_CM_DEFAULT))
+        SHOW_AOIS = bool(getattr(args, "show_aois", False))
+        configure_aoi_layout(self.info_font, self.aid_label_font, self.aid_font, self.font)
+        print(f"[GEOMETRY] {SCREEN_WIDTH} px = {SCREEN_WIDTH_CM} cm at {VIEW_DISTANCE_CM} cm: "
+              f"{AOI_LAYOUT.px_per_deg:.2f} px/deg; AOI pad {AOI_PAD_DEG} deg = {AOI_LAYOUT.pad_px:.1f} px")
+
+        # Eye tracker (connects in run(), after the participant number).
+        clock_fn = timing.now if timing is not None else time.perf_counter
+        self.tracker = make_tracker(
+            getattr(args, "eyetracker", "eyelink"),
+            ip=getattr(args, "eyelink_ip", None) or "100.1.1.1",
+            clock_fn=clock_fn,
+        )
 
     def save_display_check_csv(self) -> str:
         """One row per launch: results_<participant>_<ts>[_PILOT]_DISPLAY_CHECK.csv."""
@@ -4812,8 +4393,8 @@ class ATCLabApp:
             return [found]
 
         calibration = self._find_block("CALIBRATION")
-        aided = {name: self._find_block(name) for name in MAIN_BLOCK_NAMES}
-        missing = [name for name, block in [("CALIBRATION", calibration), *aided.items()] if block is None]
+        main = {name: self._find_block(name) for name in MAIN_BLOCK_NAMES}
+        missing = [name for name, block in [("CALIBRATION", calibration), *main.items()] if block is None]
         if missing:
             raise SystemExit(f"[BLOCKS] Missing block(s) in BLOCKS: {', '.join(missing)}")
 
@@ -4823,7 +4404,7 @@ class ATCLabApp:
             f"[CB-BLOCKS] participant_id={self.participant_id} => counterbalance row "
             f"{alloc['counterbalance_row']}, order #{alloc['condition_order_idx']}: {order_names}"
         )
-        return [calibration] + [aided[name] for name in order_names]
+        return [calibration] + [main[name] for name in order_names]
 
     def _counterbalance_allocation(self) -> Dict[str, Any]:
         if self.counterbalance is None:
@@ -4930,13 +4511,13 @@ class ATCLabApp:
         return int(PILOT_CALIB_SUMMARY_LAST_N) if self.pilot else int(CALIB_SUMMARY_LAST_N)
 
     def _block_n_trials(self, block: Dict[str, Any]) -> int:
-        """Trials for a block; --pilot shortens calibration and aided blocks."""
+        """Trials for a block; --pilot shortens calibration and the main blocks."""
         name = str(block.get("name", "")).upper()
         if self.pilot:
             if name == "CALIBRATION":
                 return int(PILOT_CALIBRATION_N_TRIALS)
             if name in MAIN_BLOCK_NAMES:
-                return int(PILOT_AIDED_BLOCK_N_TRIALS)
+                return int(PILOT_MAIN_BLOCK_N_TRIALS)
         return int(block.get("N_TRIALS", N_TRIALS))
 
     def _cache_calibration_doms_params(self, block_name: str):
@@ -5230,7 +4811,7 @@ class ATCLabApp:
 
     def compute_final_performance_score(self) -> float:
         """
-        Overall accuracy across the four aided blocks only.
+        Overall accuracy across MANUAL, AUTOMATION1 and AUTOMATION2 only (as the original).
         Timeouts and missing responses count as incorrect.
         """
         score_blocks = set(MAIN_BLOCK_NAMES)
@@ -5344,19 +4925,17 @@ class ATCLabApp:
             f"mu_high={params['mu_high_start']:.3f}, sd_high={sd_high_label}"
         )
 
-        # Exact-count schedule: conflict balance, aid correctness and confidence.
+        # Exact-count schedule: conflict balance and aid correctness.
         self.block_schedule = build_block_schedule(
             total_trials,
             automation_on=bool(AUTOMATION_ON),
             aid_acc=float(AUTOMATION_ACC),
-            confidence_condition=CONFIDENCE_CONDITION if AUTOMATION_ON else None,
         )
         if AUTOMATION_ON:
             n_aid_correct = sum(1 for t in self.block_schedule if t["aid_correct"])
-            print(
-                f"[{block_name}] Schedule: {n_aid_correct}/{total_trials} aid-correct; "
-                f"confidence condition={CONFIDENCE_CONDITION}"
-            )
+            print(f"[{block_name}] Schedule: {n_aid_correct}/{total_trials} aid-correct "
+                  f"(aid accuracy setting {AUTOMATION_ACC})")
+        n_rejections = 0
 
         for i in range(total_trials):
             planned = self.block_schedule[i]
@@ -5382,9 +4961,15 @@ class ATCLabApp:
                 staircase=self.staircase,
                 is_conflict_target=planned["is_conflict_target"],
                 aid_correct=planned["aid_correct"],
-                aid_confidence=planned["aid_confidence"],
-                confidence_condition=CONFIDENCE_CONDITION,
             )
+            n_rejections += int(trial.aoi_rejections or 0)
+            et_context = {
+                "trialid": f"B{int(block_idx)}T{i + 1}",
+                "block": block_name,
+                "block_idx": int(block_idx),
+                "trial_idx": i + 1,
+                "condition": block_condition_label(block_name),
+            }
  
             res = run_trial(
                 screen=self.screen,
@@ -5401,6 +4986,8 @@ class ATCLabApp:
                 aid_font=self.aid_font,
                 run_ts=self.run_ts,
                 timing=self.timing,
+                tracker=self.tracker,
+                et_context=et_context,
             )
 
             self._annotate_trial_result(res, block_name=block_name, block_idx=block_idx)
@@ -5410,86 +4997,69 @@ class ATCLabApp:
 
             self.results.append(res)
             self._update_staircase_from_result(trial, res)
+        print(f"[{block_name}] AOI geometry re-draws: {n_rejections} over {len(self.results)} trials")
 
-    def compute_confidence_summary(self, *, block_name: str, block_order: int) -> Optional[Dict[str, Any]]:
-        """Planned (whole schedule) and realised (completed trials) confidence statistics."""
-        cond = CONFIDENCE_CONDITION
-        if not AUTOMATION_ON or cond is None:
-            return None
-        spec = CONFIDENCE_CONDITIONS[cond]
-        sched = list(self.block_schedule or [])
-        planned = confidence_schedule_stats(
-            [t["aid_confidence"] for t in sched],
-            [bool(t["aid_correct"]) for t in sched],
+    # ---------------- Eye tracker: session, blocks, per-launch CSV ----------------
+
+    def _et_geometry(self) -> Dict[str, Any]:
+        return {"screen_width_cm": SCREEN_WIDTH_CM, "view_distance_cm": VIEW_DISTANCE_CM,
+                "px_per_deg": round(current_px_per_deg(), 4)}
+
+    def _et_open_session(self):
+        """Connect (fails loudly for eyelink), send the setup commands, set up calibration graphics."""
+        self.tracker.open_session(self.screen.get_size(), self._et_geometry(), screen=self.screen,
+                                  bg_color=BG_COLOR, fg_color=ELEMENT_COLOR, font=self.font)
+        print(f"[EYETRACKER] mode={self.tracker.mode} version={self.tracker.tracker_version!r}")
+
+    def _et_start_block(self, *, block_order: int, block_name: str) -> Dict[str, Any]:
+        """Per-block EDF, (re)calibration and drift check, before the block's first trial."""
+        info: Dict[str, Any] = {"calibration_done": 0}
+        if self.tracker.mode == "none":
+            return info
+        host = edf_host_name(block_order, self.run_ts)
+        local = self._build_block_output_path(block_order=block_order, block_name=block_name)[:-4] + ".edf"
+        preamble = f"ATC eye tracking participant {self._participant_value()} block {block_name} run {self.run_ts}"
+        self.tracker.open_block_file(host, local, preamble=preamble)
+        if not self._et_calibrated:
+            info.update(self.tracker.calibrate())             # session start: camera setup + calibration + validation
+            self._et_calibrated = True
+        else:
+            choice = run_et_operator_screen(self.screen, self.clock, self.font, block_name)
+            if choice == "recalibrate":
+                info.update(self.tracker.calibrate())
+        info.update(self.tracker.drift_check(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2))
+        avg, mx = info.get("validation_avg_err_deg", ""), info.get("validation_max_err_deg", "")
+        if avg != "":
+            ok = info.get("validation_meets_recommendation", "") == "1"
+            print(f"[EYETRACKER] validation avg {avg} deg, max {mx} deg "
+                  f"({'meets' if ok else 'DOES NOT meet'} the recommended avg < {RECOMMENDED_AVG_ERR_DEG} / "
+                  f"max < {RECOMMENDED_MAX_ERR_DEG} deg)")
+        self.tracker.message(f"BLOCK_START {block_name} {block_order}")
+        return info
+
+    def _et_end_block(self, *, block_order: int, block_name: str, started: Dict[str, Any]):
+        self.tracker.message(f"BLOCK_END {block_name} {block_order}")
+        transfer = self.tracker.close_and_transfer()
+        row = {k: "" for k in ET_BLOCK_FIELDS}
+        row.update(self.tracker.session_fields())
+        row.update({k: v for k, v in started.items() if k in row})
+        row.update(
+            participant_id=self._participant_value(), run_timestamp=self.run_ts, pilot=int(self.pilot),
+            block=block_name, block_idx=int(block_order), edf_host_name=self.tracker.edf_host_name,
+            edf_local_path=transfer.get("edf_local_path", ""), edf_transfer_status=transfer.get("edf_transfer_status", ""),
+            edf_bytes=transfer.get("edf_bytes", ""), n_trials_recorded=self.tracker.n_trials_recorded,
+            blocking_calls_in_window=len(self.tracker.window_violations),
+            logged_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
+        self.eyetracking_rows.append(row)
+        self.save_eyetracking_csv()
+        print(f"[EYETRACKER] {block_name}: {row['edf_transfer_status']} {row['edf_local_path']}")
 
-        def _num(v):
-            try:
-                return float(v)
-            except (TypeError, ValueError):
-                return None
-
-        done_conf, done_correct = [], []
-        n_followed = n_followed_den = 0
-        for r in self.results:
-            ac = r.get("aid_correct", "")
-            if ac in ("", None):
-                continue
-            c = _num(r.get("aid_confidence", ""))
-            if c is not None:
-                done_conf.append(c)
-                done_correct.append(int(ac) == 1)
-            fa = r.get("followed_aid", "")
-            if fa not in ("", None):
-                n_followed_den += 1
-                n_followed += int(fa)
-        realised = confidence_schedule_stats(done_conf, done_correct)
-        n_aid_correct = sum(1 for t in sched if t["aid_correct"])
-
-        def _r(v, nd=4):
-            return "" if (v is None or (isinstance(v, float) and math.isnan(v))) else round(float(v), nd)
-
-        return {
-            "participant_id": self._participant_value(),
-            "run_timestamp": self.run_ts,
-            "block": block_name,
-            "block_idx": int(block_order),
-            "confidence_condition": cond,
-            "confidence_shown": int(bool(spec["shown"])),
-            "n_trials_planned": len(sched),
-            "n_trials_completed": len(self.results),
-            "aid_accuracy_setting": AUTOMATION_ACC,
-            "aid_correct_planned_prop": _r(n_aid_correct / len(sched)) if sched else "",
-            "conf_target_mean": "" if spec["target_mean"] is None else spec["target_mean"],
-            "conf_target_r": CONFIDENCE_TARGET_R if spec["shown"] else "",
-            "conf_class_sd_setting": "" if spec["sd"] is None else spec["sd"],
-            "planned_mean": _r(planned["mean"]),
-            "planned_r": _r(planned["r"]),
-            "planned_mean_correct": _r(planned["mean_correct"]),
-            "planned_mean_incorrect": _r(planned["mean_incorrect"]),
-            "planned_min": _r(planned["min"], 0),
-            "planned_max": _r(planned["max"], 0),
-            "realised_n": realised["n"],
-            "realised_mean": _r(realised["mean"]),
-            "realised_r": _r(realised["r"]),
-            "realised_mean_correct": _r(realised["mean_correct"]),
-            "realised_mean_incorrect": _r(realised["mean_incorrect"]),
-            "followed_aid_prop": _r(n_followed / n_followed_den) if n_followed_den else "",
-            "counterbalance_row": (self.counterbalance or {}).get("counterbalance_row", ""),
-            "pilot": int(self.pilot),
-        }
-
-    def save_confidence_summary_csv(self, *, block_order: int, block_name: str) -> Optional[str]:
-        row = self.compute_confidence_summary(block_name=block_name, block_order=block_order)
-        if row is None:
-            return None
+    def save_eyetracking_csv(self) -> str:
+        """One row per block: results_<participant>_<ts>[_PILOT]_EYETRACKING.csv (rewritten after each block)."""
         self._ensure_results_dir()
-        out_path = self._build_block_output_path(
-            block_order=block_order, block_name=block_name, suffix="_CONFIDENCE_SUMMARY"
-        )
-        self._write_csv_rows(out_path=out_path, fieldnames=list(row.keys()), rows=[row])
-        self.confidence_summaries.append(row)
-        print(f"Confidence summary saved to: {out_path}")
+        out_path = os.path.join(RESULTS_DIR, f"results_{self.base_with_participant()}_EYETRACKING.csv")
+        self._write_csv_rows(out_path=out_path, fieldnames=list(ET_BLOCK_FIELDS), rows=self.eyetracking_rows)
         return out_path
 
     def save_results_csv(self, *, block_order: int, block_name: str):
@@ -5660,7 +5230,14 @@ class ATCLabApp:
         self._set_key_mapping()
         blocks_to_run = self._resolve_blocks_to_run()
         self.save_display_check_csv()
+        self._et_open_session()
+        try:
+            self._run_blocks(blocks_to_run)
+        finally:
+            if self.tracker.session_open:
+                self.tracker.close_session()
 
+    def _run_blocks(self, blocks_to_run):
         for loop_idx, (b_idx, block) in enumerate(blocks_to_run):
             is_last_block = (loop_idx == len(blocks_to_run) - 1)
             name = str(block.get("name", f"BLOCK{b_idx+1}"))
@@ -5674,13 +5251,14 @@ class ATCLabApp:
             if isinstance(pre, dict) and pre.get("quit"):
                 pygame.quit()
                 return
-            self._prepare_block(block, name)
 
             presented_order = loop_idx + 1
+            et_started = self._et_start_block(block_order=presented_order, block_name=name)
+            self._prepare_block(block, name)
             self.run_trials(n_trials=n_trials, block_name=name, block_idx=presented_order)
+            self._et_end_block(block_order=presented_order, block_name=name, started=et_started)
             self.save_results_csv(block_order=presented_order, block_name=name)
             self.all_results.extend([dict(r) for r in self.results])
-            self.save_confidence_summary_csv(block_order=presented_order, block_name=name)
             self.doms_stats = self.compute_doms_summary(
                 exclude_first_trials=self._summary_exclusion_trials(name),
                 summary_last_n=self._summary_last_n(name),
@@ -5715,6 +5293,42 @@ class ATCLabApp:
                     return
 
 
+def block_condition_label(block_name: str) -> str:
+    """CALIBRATION / MANUAL / HIGH (95% aid) / LOW (65% aid), as sent in !V TRIAL_VAR condition."""
+    name = str(block_name).upper()
+    acc = AID_ACCURACY_BY_BLOCK.get(name)
+    if acc is None:
+        return name
+    return "HIGH" if acc == AID_ACCURACY_HIGH else "LOW"
+
+
+def run_et_operator_screen(screen, clock, font, block_name: str) -> str:
+    """Before blocks 2+: the experimenter recalibrates (C) or goes on to the drift check (Enter / Space)."""
+    lines = [
+        "Eye tracker check",
+        "",
+        "Experimenter: press C to recalibrate the eye tracker,",
+        "or ENTER to continue to the drift check.",
+    ]
+    while True:
+        clock.tick(FPS)
+        for event in pygame.event.get():
+            if event.type == pygame.KEYDOWN:
+                if is_hard_quit_event(event):
+                    return "continue"
+                if event.key == pygame.K_c:
+                    return "recalibrate"
+                if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                    return "continue"
+        screen.fill(BG_COLOR)
+        gap = int(font.get_linesize() * 1.5)
+        y0 = SCREEN_HEIGHT // 2 - gap * len(lines) // 2
+        for i, line in enumerate(lines):
+            if line:
+                draw_text(screen, font, line, TEXT_COLOR, (SCREEN_WIDTH // 2, y0 + i * gap))
+        pygame.display.flip()
+
+
 # ------------------------------ Main / CLI -------------------------------
 
 def parse_args():
@@ -5742,7 +5356,7 @@ def parse_args():
         "--block",
         type=str,
         default=None,
-        help="Run only a single block by name (CALIBRATION/AID_NOCONF/AID_ALIGNED/AID_OVER/AID_UNDER). "
+        help="Run only a single block by name (CALIBRATION/MANUAL/AUTOMATION1/AUTOMATION2). "
              "Example: --block CALIBRATION (leading '-' tolerated: --block -calibration)."
     )
     parser.add_argument(
@@ -5750,9 +5364,20 @@ def parse_args():
         action="store_true",
         default=False,
         help=(f"Short pilot session: {PILOT_CALIBRATION_N_TRIALS} calibration trials and "
-              f"{PILOT_AIDED_BLOCK_N_TRIALS} trials per aided block; output files are tagged "
+              f"{PILOT_MAIN_BLOCK_N_TRIALS} trials per main block; output files are tagged "
               f"_{PILOT_FILE_TAG}_ and pilot/real calibrations are never mixed."),
     )
+    parser.add_argument("--eyetracker", choices=ET_MODES, default="eyelink",
+                        help="eyelink (real tracker; fails loudly if it cannot connect), dummy "
+                             "(pylink.EyeLink(None)), simulated (no pylink; Mac pilots and tests) or none.")
+    parser.add_argument("--eyelink-ip", dest="eyelink_ip", default="100.1.1.1",
+                        help="EyeLink Host PC address (default 100.1.1.1).")
+    parser.add_argument("--screen-width-cm", dest="screen_width_cm", type=float, default=SCREEN_WIDTH_CM_DEFAULT,
+                        help="Visible width of the task screen in cm (PLACEHOLDER default; measure the lab screen).")
+    parser.add_argument("--view-distance-cm", dest="view_distance_cm", type=float, default=VIEW_DISTANCE_CM_DEFAULT,
+                        help="Eye-to-screen distance in cm (PLACEHOLDER default; measure at the chin rest).")
+    parser.add_argument("--show-aois", dest="show_aois", action="store_true", default=False,
+                        help="DEVELOPMENT ONLY: draw the padded areas of interest on the trial screen.")
     parser.add_argument("--fullscreen", action="store_true", default=True,
                     help="Run in fullscreen at the display's native resolution.")
     parser.add_argument("--allow-no-vsync", dest="allow_no_vsync", action="store_true", default=False,
@@ -5786,7 +5411,9 @@ def main():
     print(f"[DISPLAY] {SCREEN_WIDTH}x{SCREEN_HEIGHT} UI_SCALE={UI_SCALE:.3f} GEOM_SCALE={GEOM_SCALE:.3f}")
     print(f"[CLI] AUTOMATION_ON={AUTOMATION_ON} AUTOMATION_ACC={AUTOMATION_ACC} AUTOMATION_DELAY_SEC={AUTOMATION_DELAY_SEC}")
     if bool(getattr(args, "pilot", False)):
-        print(f"[CLI] PILOT session: calibration={PILOT_CALIBRATION_N_TRIALS}, aided blocks={PILOT_AIDED_BLOCK_N_TRIALS} trials")
+        print(f"[CLI] PILOT session: calibration={PILOT_CALIBRATION_N_TRIALS}, main blocks={PILOT_MAIN_BLOCK_N_TRIALS} trials")
+    print(f"[CLI] eyetracker={args.eyetracker} screen_width_cm={args.screen_width_cm} "
+          f"view_distance_cm={args.view_distance_cm} show_aois={args.show_aois}")
 
     if args.seed is not None:
         random.seed(args.seed)
@@ -5811,3 +5438,5 @@ if __name__ == "__main__":
         raise SystemExit(f"[TIMING ERROR] {exc}") from exc
     except DisplayTimingError as exc:
         raise SystemExit(f"[DISPLAY TIMING ERROR] {exc}") from exc
+    except EyeTrackerError as exc:
+        raise SystemExit(f"[EYE TRACKER ERROR] {exc}") from exc

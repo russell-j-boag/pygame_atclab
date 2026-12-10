@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-"""Freeze collated Exp 1 (ATC aid confidence) trials as a DMC2 input snapshot.
+"""Freeze collated ATC eye-tracking trials as a DMC2 input snapshot.
 
-Mirrors the conventions of the DMC preparers in aid_reliance_2026_awrl_lba
-(scripts/prepare_virus_atc.py, ATC branch; prepare_time_pressure.py): source
-files are read-only, rows are asserted against the task contract, and the
-snapshot is written atomically to <out>/<snapshot_id>/ with trials.csv,
-participants.csv, observation_audit.csv and manifest.json (sha256 of inputs and
-outputs, row counts, strength scaling).
+Mirrors aid_reliance_2026_awrl_lba/scripts/prepare_virus_atc.py (ATC branch),
+with 200-trial blocks: source files are read-only, rows are asserted against the
+task contract, and the snapshot is written atomically to <out>/<snapshot_id>/
+with trials.csv, participants.csv, observation_audit.csv and manifest.json
+(sha256 of inputs and outputs, row counts, strength scaling).
 
-Modelled trials are the four aided blocks (CALIBRATION is excluded). Coding:
-  subjects  s%03d (source participant id)       trials  1..N per subject (presented order)
-  S / R     CONFLICT -> BLACK, NONCONFLICT/NON-CONF -> WHITE (as prepare_virus_atc.py)
-  Aid       aid label mapped the same way (never NONE: every modelled block is aided)
-  rt        seconds; Inf on timeout (right-censored at deadline 10 s); raw_rt is the source rt_s
-  observe   timeout OR rt >= 0.2 (exactly 0.2 kept)
-  strength  z-scored |DOMS - 5 NM| over all modelled trials (strength_raw keeps NM)
-  time      (t - 1) / (N - 1); learn NA
-plus study factors confidence_condition, confidence_shown, aid_confidence (NA when
-not shown), task_block (position 1-4 of the aided block in the participant's order).
+Modelled trials are MANUAL, AUTOMATION1 and AUTOMATION2 (CALIBRATION is
+excluded). Coding, as prepare_virus_atc.py:
+  subjects       atc_%03d (source participant id); trials 1..N per subject (presented order)
+  task_block     1-3 (position of the block); block_trial 1..200
+  phase          manual / high (aid_accuracy_setting .95) / low (.65)
+  reliability    .95 / .65, NA on MANUAL; reliability_x +.5 / -.5, 0 on MANUAL
+  S / R          CONFLICT -> BLACK, NON-CONF / NONCONFLICT -> WHITE
+  Aid            aid label mapped the same way; NONE on MANUAL
+  rt             seconds; Inf on timeout (right-censored at the 10 s deadline); raw_rt is rt_s
+  observe        timeout OR rt >= 0.2 (exactly 0.2 kept)
+  strength       z-scored |DOMS - 5 NM| over all modelled trials (strength_raw keeps NM)
+  time           (t - 1) / (N - 1); learn NA
+  objective_aid_correct  NA on MANUAL; aid_error 0
+plus the eye-tracking keys (et_trialid, edf_file) so gaze measures can be joined.
 
 Usage:
   python analysis/prepare_dmc_trials.py --data data [--out analysis_outputs/dmc] [--include-pilot]
@@ -65,8 +68,8 @@ def blank(x):
 
 
 def prepare(data_dir, output, include_pilot=False):
-    source = Path(data_dir) / "data_aid_confidence.csv"
-    identity = {"data_aid_confidence.csv": sha(source), "preprocessor": sha(__file__),
+    source = Path(data_dir) / "data_eye_tracking.csv"
+    identity = {"data_eye_tracking.csv": sha(source), "preprocessor": sha(__file__),
                 "design_constants.json": sha(ROOT / "analysis" / "design_constants.json")}
     raw = read(source)
     assert raw, "no collated trials"
@@ -77,7 +80,8 @@ def prepare(data_dir, output, include_pilot=False):
     assert pilots in ({"0"}, {"1"}), "mixed pilot and real sessions"
     n_block = DESIGN["n_trials"][size]
     main_blocks = DESIGN["main_blocks"]
-    cond_by_block = DESIGN["confidence_condition_by_block"]
+    acc_by_block = DESIGN["aid_accuracy_by_block"]
+    manual_block = DESIGN["manual_block"]
     experimental = [r for r in raw if r["block"] != DESIGN["calibration_block"]]
     assert {r["block"] for r in experimental} <= set(main_blocks)
 
@@ -98,9 +102,9 @@ def prepare(data_dir, output, include_pilot=False):
     for pid, rr in sorted(groups.items(), key=lambda x: int(x[0])):
         rr.sort(key=lambda r: (int(r["block_idx"]), int(r["trial_idx"])))
         assert len({r["run_timestamp"] for r in rr}) == 1, f"participant {pid}: more than one session"
-        subject = f"s{int(pid):03d}"
+        subject = f"atc_{int(pid):03d}"
         order = list(dict.fromkeys(r["block"] for r in rr))
-        assert sorted(order) == sorted(main_blocks), f"participant {pid}: aided blocks {order}"
+        assert sorted(order) == sorted(main_blocks), f"participant {pid}: main blocks {order}"
         assert "|".join(order) == rr[0]["block_order"], f"participant {pid}: block order differs from allocation"
         n_sub = len(rr)
         position = {b: i + 1 for i, b in enumerate(order)}
@@ -110,11 +114,11 @@ def prepare(data_dir, output, include_pilot=False):
             seen[block] += 1
             bt = seen[block]
             assert int(r["trial_idx"]) == bt, f"participant {pid} {block}: trial_idx not contiguous"
-            cond = r["confidence_condition"]
-            assert cond == cond_by_block[block]
-            shown = bool(DESIGN["confidence_conditions"][cond]["shown"])
-            assert r["aid_confidence_shown"] == str(int(shown))
-            assert blank(r["aid_confidence"]) == (not shown)
+            aided = block != manual_block
+            rel = float(r["aid_accuracy_setting"]) if aided else None
+            assert not aided or rel == float(acc_by_block[block]), f"participant {pid} {block}: reliability {rel}"
+            assert rel in (None, .95, .65)
+            phase = ("high" if rel == .95 else "low") if aided else "manual"
             stimulus = LABELS[r["stimulus"].upper()]
             assert float(r["deadline_s"]) == DEADLINE_S and float(r["doms_thresh_nm"]) == THRESHOLD_NM
             assert (float(r["DOMS"]) < THRESHOLD_NM) == (stimulus == "BLACK")
@@ -126,15 +130,18 @@ def prepare(data_dir, output, include_pilot=False):
             else:
                 assert math.isfinite(rt) and 0 <= rt < DEADLINE_S
                 assert r["feedback"] == ("CORRECT" if response == stimulus else "INCORRECT")
-            aid = LABELS[r["aid_label"].upper()]
-            assert (r["aid_correct"] in ("1", "1.0", "TRUE")) == (aid == stimulus)
+            if aided:
+                aid = LABELS[r["aid_label"].upper()]
+                assert (r["aid_correct"] in ("1", "1.0", "TRUE")) == (aid == stimulus)
+            else:
+                assert blank(r.get("aid_label")) and blank(r.get("aid_correct"))
+                aid = "NONE"
             observe = timeout or rt >= RT_MIN_S
             physical = strength(r)
             rows.append(dict(
                 subjects=subject, source_participant_id=pid, run_timestamp=r["run_timestamp"], task="atc",
-                trials=t, task_block=position[block], block_trial=bt, block=block,
-                confidence_condition=cond, confidence_shown=int(shown),
-                aid_confidence="NA" if not shown else float(r["aid_confidence"]),
+                trials=t, task_block=position[block], block_trial=bt, block=block, phase=phase,
+                reliability=rel if aided else "NA", reliability_x=(.5 if rel == .95 else -.5) if aided else 0,
                 S=stimulus, Aid=aid, R=response, rt="Inf" if timeout else rt, raw_rt=r["rt_s"],
                 source_stimulus=r["stimulus"], source_response=r["response"], source_aid=r["aid_label"],
                 key_response1=r["key_conflict"], key_response2=r["key_nonconf"],
@@ -142,18 +149,23 @@ def prepare(data_dir, output, include_pilot=False):
                 mask_reason="" if observe else ("nonpositive_rt" if rt <= 0 else "anticipatory_rt"),
                 strength_raw=physical, strength=(physical - mean) / sd,
                 time=(t - 1) / (n_sub - 1) if n_sub > 1 else 0.0, learn="NA",
-                feedback_available=int(not timeout), objective_aid_correct=int(aid == stimulus),
-                personal_error=int(not timeout and response != stimulus),
+                feedback_available=int(not timeout),
+                objective_aid_correct=int(aid == stimulus) if aided else "NA",
+                personal_error=int(not timeout and response != stimulus), aid_error=0,
                 stimulus_onset_s=r["stimulus_onset_s"], rt_timing_version=r["rt_timing_version"],
-                display_sync=r["display_sync"],
+                display_sync=r["display_sync"], et_mode=r["et_mode"], et_trialid=r["et_trialid"],
+                edf_file=r["edf_file"],
             ))
         for b in order:
             if seen[b] != n_block[b]:
                 assert size == "pilot" and seen[b] < n_block[b], f"participant {pid} {b}: {seen[b]} trials"
                 truncated.append(f"{subject}:{b}:{seen[b]}/{n_block[b]}")
         sub_rows = rows[-n_sub:]
+        phases = [{"MANUAL": "manual"}.get(b) or ("high" if float(acc_by_block[b]) == .95 else "low") for b in order]
+        assert set(phases) == {"manual", "high", "low"}
         ledger.append(dict(subjects=subject, task="atc", source_participant_id=pid,
-                           run_timestamp=rr[0]["run_timestamp"], included=True, block_order="|".join(order),
+                           run_timestamp=rr[0]["run_timestamp"], included=True, block_order="|".join(phases),
+                           source_block_order="|".join(order),
                            counterbalance_row=rr[0]["counterbalance_row"], key_conflict=rr[0]["key_conflict"],
                            trials=n_sub, timeouts=sum(r["timeout"] for r in sub_rows),
                            masked_observations=sum(not r["observe"] for r in sub_rows)))
@@ -162,18 +174,19 @@ def prepare(data_dir, output, include_pilot=False):
         assert all(l["trials"] == per for l in ledger) and len(rows) == per * len(ledger)
     n_timeouts = sum(r["timeout"] for r in rows)
     n_masked = sum(not r["observe"] for r in rows)
-    assert sha(source) == identity["data_aid_confidence.csv"], "source changed while reading"
+    assert sha(source) == identity["data_eye_tracking.csv"], "source changed while reading"
     sid = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     dest = output / sid
     manifest = dict(
-        schema_version=1, snapshot_id=sid, study="aid_confidence_atc", identity=identity,
-        source_files={"data_aid_confidence.csv": str(source.resolve())}, session_size=size,
+        schema_version=1, snapshot_id=sid, study="eye_tracking_atc", identity=identity,
+        source_files={"data_eye_tracking.csv": str(source.resolve())}, session_size=size,
         pilot_included=size == "pilot", participants=len(ledger), trials=len(rows), timeouts=n_timeouts,
         masked_observations=n_masked, truncated_blocks=truncated, scaling={"atc": scaling},
         modelled_blocks=main_blocks, excluded_blocks=[DESIGN["calibration_block"]],
         response_labels={"BLACK": "CONFLICT", "WHITE": "NONCONFLICT"},
+        reliability_coding={"high": 0.95, "low": 0.65, "reliability_x": {"high": 0.5, "low": -0.5, "manual": 0}},
         observation_policy=dict(deadline_s=DEADLINE_S, rt_min_s=RT_MIN_S, slow_tail_censoring=False,
                                 advice_learning=False, timeouts="right_censored_rt_inf",
                                 calibration_in_likelihood=False),

@@ -7,15 +7,15 @@ source("0-helpers.R")
 # Run pre-task instructions
 run_instructions()
 
-# Run task (CALIBRATION + four aided blocks in counterbalanced order)
-run_atclab()
+# Run task (CALIBRATION + MANUAL / 95% aid / 65% aid, counterbalanced) with the
+# EyeLink. MEASURE the screen width and viewing distance in the lab and set them:
+run_atclab(eyetracker = "eyelink", screen_width_cm = 53, view_distance_cm = 60)
 
-# # Short end-to-end pilot (40 calibration trials, 20 per aided block; files tagged _PILOT_):
-# run_atclab(pilot = TRUE)
+# # Short end-to-end pilot on a Mac without the tracker (files tagged _PILOT_):
+# run_atclab(pilot = TRUE, eyetracker = "simulated", allow_no_vsync = TRUE)
 
 # # You can also run one block at a time by selecting a specific block:
 # run_atclab(block = "CALIBRATION")
-# run_atclab(block = "AID_NOCONF")
-# run_atclab(block = "AID_ALIGNED")
-# run_atclab(block = "AID_OVER")
-# run_atclab(block = "AID_UNDER")
+# run_atclab(block = "MANUAL")
+# run_atclab(block = "AUTOMATION1")
+# run_atclab(block = "AUTOMATION2")

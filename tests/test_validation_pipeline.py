@@ -1,5 +1,7 @@
-"""Whole validation chain on a pilot-size simulated session (subprocess; dummy driver only):
-task -> ground truth -> collate_data.R -> validate_collated_data.R -> DMC preparer/check -> linear models.
+"""Whole validation chain on a pilot-size simulated session (subprocess; dummy driver only;
+simulated eye tracker): task -> ground truth -> tracker-message timing and placement checks ->
+collate_data.R -> validate_collated_data.R -> DMC preparer/check -> linear models -> gaze measures
+on the simulated ASC files vs the tracker's true measures.
 Also checks that the validators reject corrupted data and that exported design tables are current.
 """
 
@@ -56,7 +58,7 @@ class PilotChainTests(unittest.TestCase):
         self.assertEqual(self.proc.returncode, 0, self.proc.stdout[-4000:] + self.proc.stderr[-4000:])
         r = self.report
         self.assertTrue(r["passed"])
-        self.assertEqual(r["n_trials"], 120)
+        self.assertEqual(r["n_trials"], 100)
         self.assertEqual(r["row_mismatches"], 0)
         import simulate_sessions as sim
         self.assertEqual(set(r["edge_cases"]), set(sim.EDGE_CASE_RATES) | {"normal"})
@@ -65,10 +67,29 @@ class PilotChainTests(unittest.TestCase):
             self.assertLess(s["max_abs_rt_err_s"], 1e-9, label)
         self.assertEqual(r["edge_cases"]["deadline_minus_1us_late"]["retrieved_after_deadline"],
                          r["edge_cases"]["deadline_minus_1us_late"]["n"])
-        for step in ("collate", "validate", "prepare_dmc", "check_dmc_input", "linear_models", "collated_vs_truth"):
+        for step in ("collate", "validate", "prepare_dmc", "check_dmc_input", "linear_models", "gaze_measures",
+                     "collated_vs_truth"):
             self.assertEqual(r["chain"][step]["returncode"], 0, (step, r["chain"][step]["tail"][-3000:]))
         self.assertIn("VALIDATION PASS", r["chain"]["validate"]["tail"])
         self.assertIn("DMC INPUT PASS", r["chain"]["check_dmc_input"]["tail"])
+        self.assertIn("[GAZE] PASS", r["chain"]["gaze_measures"]["tail"])
+        self.assertIn("0 mismatches", r["chain"]["gaze_measures"]["tail"])
+
+    def test_tracker_message_timing_and_placement(self):
+        r = self.report
+        tm = r["tracker_messages"]
+        self.assertEqual(tm["failures"], 0, tm["first_failures"])
+        for word in ("STIM_ONSET", "FIXATION_ONSET", "FEEDBACK_ONSET"):
+            self.assertEqual(tm["by_event"][word]["n"], 100, word)
+            self.assertLess(tm["by_event"][word]["max_abs_err_ms"], 1.0 + 1e-3, word)
+        self.assertEqual(tm["by_event"]["RESPONSE"]["n"] + tm["by_event"].get("TIMEOUT", {"n": 0})["n"], 100)
+        self.assertLess(tm["by_event"]["et_onset_tracker_ms"]["max_abs_err_ms"], 0.1)
+        p = r["placement"]["6"]
+        self.assertEqual(p["violations"], 0)
+        self.assertEqual(p["n_windows"], 100)
+        self.assertGreater(p["min_clearance_ms"], 0)
+        self.assertEqual(p["calls"]["start_recording"], 100)
+        self.assertEqual(p["calls"]["stop_recording"], 100)
 
     def test_comparator_detects_a_2ns_rt_error(self):
         import simulate_sessions as sim
@@ -87,7 +108,7 @@ class PilotChainTests(unittest.TestCase):
     def corrupted(self, mutate):
         dest = Path(self.td.name) / f"bad_{mutate.__name__}"
         shutil.copytree(self.out / "data", dest)
-        path = dest / "data_aid_confidence.csv"
+        path = dest / "data_eye_tracking.csv"
         with path.open(newline="") as f:
             rows = list(csv.DictReader(f))
         mutate(rows)
@@ -114,13 +135,43 @@ class PilotChainTests(unittest.TestCase):
         def drop_trial(rows):
             del rows[50]
 
+        def overlapping_aoi(rows):
+            r = rows[60]
+            r["aoi_ac2_x"], r["aoi_ac2_y"] = r["aoi_ac1_x"], r["aoi_ac1_y"]
+            r["aoi_ac2_vx"], r["aoi_ac2_vy"] = r["aoi_ac1_vx"], r["aoi_ac1_vy"]
+
+        def message_in_window(rows):
+            rows[70]["et_n_msgs_in_window"] = "2"
+
         for mutate, expect in ((shift_rt, "rt_s == response_timestamp_s - stimulus_onset_s"),
                                (wrong_correct, "correct == (response == stimulus)"),
-                               (drop_trial, "global_trial contiguous")):
+                               (drop_trial, "global_trial contiguous"),
+                               (overlapping_aoi, "padded AC1 and AC2 never overlap"),
+                               (message_in_window, "one message (STIM_ONSET) inside each response window")):
             run = self.rscript(ROOT / "tests" / "validate_collated_data.R", self.corrupted(mutate),
                                "--allow-dummy-display", "--expect-pilot")
             self.assertEqual(run.returncode, 1, mutate.__name__)
             self.assertIn(expect, run.stdout, mutate.__name__)
+
+    def test_validator_requires_eyelink_on_real_data(self):
+        dest = Path(self.td.name) / "as_real"
+        shutil.copytree(self.out / "data", dest)
+        for name in ("data_eye_tracking.csv", "data_eye_tracking_tracker_blocks.csv"):
+            path = dest / name
+            with path.open(newline="") as f:
+                rows = list(csv.DictReader(f))
+            for r in rows:
+                r["pilot"] = "0"
+            with path.open("w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(rows[0]))
+                w.writeheader()
+                w.writerows(rows)
+        run = self.rscript(ROOT / "tests" / "validate_collated_data.R", dest, "--allow-dummy-display")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("FAIL  et_mode == eyelink on every non-pilot row", run.stdout)
+        run = self.rscript(ROOT / "tests" / "validate_collated_data.R", dest, "--allow-dummy-display",
+                           "--allow-no-eyetracker")
+        self.assertNotIn("FAIL  et_mode == eyelink", run.stdout)
 
     def test_dmc_preparer_refuses_pilot_without_flag(self):
         run = subprocess.run([sys.executable, str(ROOT / "analysis" / "prepare_dmc_trials.py"), "--data",
@@ -132,11 +183,14 @@ class PilotChainTests(unittest.TestCase):
     def test_display_check_and_ground_truth_files(self):
         checks = list((self.out / "output").glob("results_p006_*_PILOT_DISPLAY_CHECK.csv"))
         self.assertEqual(len(checks), 1)
-        with (self.out / "data" / "data_aid_confidence_display_checks.csv").open() as f:
+        with (self.out / "data" / "data_eye_tracking_display_checks.csv").open() as f:
             rows = list(csv.DictReader(f))
         self.assertEqual([r["sync_mode"] for r in rows], ["dummy_driver"])
         with (self.out / "ground_truth.csv").open() as f:
-            self.assertEqual(len(list(csv.DictReader(f))), 120)
+            self.assertEqual(len(list(csv.DictReader(f))), 100)
+        with (self.out / "gaze_truth.csv").open() as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 100)
+        self.assertEqual(len(list((self.out / "output").glob("results_p006_*_PILOT_b0[1-4]_*.asc"))), 4)
 
 
 if __name__ == "__main__":

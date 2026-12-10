@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
-"""Simulated participants through the real ATC aid-confidence task code.
+"""Simulated participants through the real ATC eye-tracking task code.
 
-Every session runs ``ATCLabApp.run()`` end to end (CALIBRATION then the four
-aided blocks in the participant's counterbalanced order, real trial generation,
+Every session runs ``ATCLabApp.run()`` end to end (CALIBRATION then MANUAL,
+AUTOMATION1 (95% aid) and AUTOMATION2 (65% aid) in the participant's
+counterbalanced order, real trial generation with the AOI geometry constraint,
 schedules, staircase, response windows, CSV writers) under the SDL *dummy*
-video driver with a deterministic fake PTB clock/queue (``tests/fake_timing.py``).
-Only the participant-facing screens are auto-answered and the fixation/feedback
-waits advance the fake clock instead of sleeping. No window is opened.
+video driver with a deterministic fake PTB clock/queue (``tests/fake_timing.py``)
+and the ``simulated`` eye tracker (python/eyetracker.py) running on its own
+clock: GetSecs*1000 + an offset + 35 ppm drift. Only the participant-facing
+screens are auto-answered and the fixation/feedback waits advance the fake
+clock instead of sleeping. No window is opened.
 
-The simulated participant follows the aid with a probability that rises with the
-displayed confidence (flat in AID_NOCONF), otherwise answers from their own
-judgement (accuracy rises with |DOMS - 5 NM|, ~.8 overall); RT is shifted
-lognormal (shift .25 s, median ~3 s), slightly faster when following a
-high-confidence aid. Edge cases (pre-onset presses, held keys, double presses,
-readout stalls, responses at onset / < 200 ms / at the deadline, timeouts,
-sub-millisecond RTs) are injected at fixed rates and logged in ground_truth.csv.
+The simulated participant follows the aid more often when it is more reliable
+(AUTOMATION1 .85, AUTOMATION2 .55), otherwise answers from their own judgement
+(accuracy rises with |DOMS - 5 NM|, ~.8 overall); RT is shifted lognormal
+(shift .25 s, median ~3 s), faster when following the aid. Edge cases
+(pre-onset presses, held keys, double presses, readout stalls, responses at
+onset / < 200 ms / at the deadline, timeouts, sub-millisecond RTs) are injected
+at fixed rates and logged in ground_truth.csv.
 
-Then the whole downstream chain is run and checked:
-output rows vs ground truth (|diff| < 1e-9 s after the CSV round trip) ->
-collate_data.R -> tests/validate_collated_data.R -> analysis/prepare_dmc_trials.py
--> analysis/check_dmc_input.R -> analysis/check_linear_models.R.
+Checks:
+  * every output row vs ground truth (|diff| < 1e-9 s after the CSV round trip);
+  * tracker messages: for STIM_ONSET, RESPONSE, FIXATION_ONSET and FEEDBACK_ONSET,
+    message tracker time - offset recovers the true event time on the tracker
+    clock within 1 ms; et_onset_tracker_ms (per-trial clock pair) within 0.1 ms;
+  * placement: no blocking tracker call (start/stop recording, calibration,
+    drift check, file open/close/transfer) overlaps any response window
+    [onset, response or deadline], from the tracker's GetSecs log;
+  * then the whole chain: collate_data.R -> tests/validate_collated_data.R ->
+    analysis/prepare_dmc_trials.py -> analysis/check_dmc_input.R ->
+    analysis/check_linear_models.R -> analysis/gaze_measures.py on the simulated
+    ASC files vs the tracker's true gaze measures.
 
 Usage:
   python tests/simulate_sessions.py                       # 3 full-length participants
@@ -62,8 +73,13 @@ import pygame  # noqa: E402
 import atclab as task  # noqa: E402
 import response_timing as rt  # noqa: E402
 from fake_timing import SimTiming  # noqa: E402
+from eyetracker import SimulatedTracker  # noqa: E402
 
-DEFAULT_PARTICIPANTS = (1, 2, 27)   # rows 1, 2, 27: D/J and J/D mappings, different orders
+DEFAULT_PARTICIPANTS = (1, 9, 12)   # rows 1, 9, 12: D/J and J/D mappings, three different orders
+TRACKER_OFFSET_MS = 7_654_321.0     # simulated tracker clock = GetSecs*1000 + offset + drift
+TRACKER_DRIFT_PPM = 35.0
+TRACKER_SEND_LATENCY_S = 0.0002     # each message costs 0.2 ms of (fake) time
+MSG_TOL_MS = 1.0
 TOL_S = 1e-9
 
 # Fraction of session trials per edge case (each occurs at least once per session).
@@ -86,25 +102,20 @@ EDGE_CASE_RATES = {
 STALL_S = {"stall_8ms": .008, "stall_20ms": .020, "stall_50ms": .050, "deadline_minus_1us_late": .050}
 
 RT_SHIFT, RT_SCALE, RT_SIGMA = .25, 2.75, .45   # median .25 + 2.75 = 3.0 s
-RT_CONF_SLOPE = -.012                           # log-RT change per confidence point (following a shown aid)
-FOLLOW_NOCONF = .70                             # p(follow) when confidence is not shown
-FOLLOW_INTERCEPT, FOLLOW_SLOPE = .85, .09       # logit p(follow) = a + b * (confidence - 80)
+RT_FOLLOW_SHIFT = -.15                          # log-RT change when following the aid
+P_FOLLOW = {0.95: .85, 0.65: .55}               # p(follow the aid) by aid reliability
 FIXATION_S, INTERTRIAL_S = .75, .40
 
 GT_FIELDS = [
     "participant_id", "seq", "block", "trial_idx", "edge_case", "stall_s", "stimulus", "aid_label",
-    "confidence_condition", "aid_confidence", "followed_aid_planned", "planned_key", "planned_response",
+    "reliability", "followed_aid_planned", "planned_key", "planned_response",
     "planned_offset_s", "planned_key_s", "expected_onset_s", "expected_rt_s", "expected_response",
-    "expected_correct", "expected_outcome", "expected_n_ignored",
+    "expected_correct", "expected_outcome", "expected_n_ignored", "fixation_onset_s", "feedback_onset_s",
 ]
 
 
-def p_follow(condition, confidence):
-    if condition is None:
-        return 0.0
-    if condition == "none" or confidence is None:
-        return FOLLOW_NOCONF
-    return 1.0 / (1.0 + math.exp(-(FOLLOW_INTERCEPT + FOLLOW_SLOPE * (float(confidence) - 80.0))))
+def p_follow(reliability):
+    return 0.0 if reliability is None else P_FOLLOW[round(float(reliability), 2)]
 
 
 def p_own_correct(doms_nm):
@@ -136,6 +147,21 @@ class SimParticipant(SimTiming):
         self.held_key = None
         self.scheduled = False
         self.truth = []
+        self.fixation_onsets = []
+
+    def show_fixation(self, *a, **k):
+        assert not self.active, "fixation shown while the response queue is running"
+        onset = self.t
+        self.fixation_onsets.append(onset)
+        self.wait(FIXATION_S)
+        return {"quit": False, "onset_s": onset}
+
+    def show_feedback(self, *a, **k):
+        assert not self.active, "feedback shown while the response queue is running"
+        onset = self.t
+        self.truth[-1]["feedback_onset_s"] = onset
+        self.wait(INTERTRIAL_S)
+        return {"quit": False, "onset_s": onset}
 
     @staticmethod
     def key_for(says_conflict):
@@ -166,17 +192,16 @@ class SimParticipant(SimTiming):
         # Same float operations as draw (+draw_delay) then flip (+flip_delay): exact onset.
         onset = (self.t + self.draw_delay) + self.flip_delay
         aided = trial.automation is not None
-        cond = getattr(trial, "confidence_condition", None) if aided else None
-        conf = trial.aid_confidence if (aided and cond not in (None, "none")) else None
+        reliability = task.AUTOMATION_ACC if aided else None
         truth_conflict = bool(trial.is_conflict)
         aid_conflict = aided and str(trial.automation).upper() == "CONFLICT"
-        follow = aided and self.rng.random() < p_follow(cond, conf)
+        follow = aided and self.rng.random() < p_follow(reliability)
         if follow:
             says_conflict = aid_conflict
         else:
             own_ok = self.rng.random() < p_own_correct(trial.doms_nm)
             says_conflict = truth_conflict if own_ok else not truth_conflict
-        mu = math.log(RT_SCALE) + (RT_CONF_SLOPE * (conf - 80.0) if (follow and conf is not None) else 0.0)
+        mu = math.log(RT_SCALE) + (RT_FOLLOW_SHIFT if follow else 0.0)
         rt_sample = RT_SHIFT + math.exp(mu + RT_SIGMA * self.rng.gauss(0.0, 1.0))
         key, other = self.key_for(says_conflict), self.key_for(not says_conflict)
         deadline = float(trial.deadline)
@@ -228,8 +253,7 @@ class SimParticipant(SimTiming):
         self.truth.append(dict(
             participant_id=self.pid, seq=self.seq + 1, block=self.block, trial_idx=trial_idx + 1,
             edge_case=label, stall_s=self.stall, stimulus=trial.conflict_status,
-            aid_label=trial.automation or "", confidence_condition=cond or "",
-            aid_confidence="" if conf is None else int(conf),
+            aid_label=trial.automation or "", reliability="" if reliability is None else reliability,
             followed_aid_planned=int(follow) if aided else "",
             planned_key=key if offset is not None else "",
             planned_response="conflict" if says_conflict else "nonconflict",
@@ -241,6 +265,8 @@ class SimParticipant(SimTiming):
             expected_correct="" if correct is None else correct,
             expected_outcome="too_slow" if not counted else ("correct" if correct else "incorrect"),
             expected_n_ignored=n_ignored,
+            fixation_onset_s=self.fixation_onsets[-1] if self.fixation_onsets else "",
+            feedback_onset_s="",
         ))
 
 
@@ -342,13 +368,13 @@ def compare_collated(truth, path):
         worst = max(worst, max(errs))
         if not ok or max(errs) >= TOL_S:
             bad.append(f"p{g['participant_id']} seq {g['seq']} ({g['edge_case']})")
-    return dict(cmd="compare collated data_aid_confidence.csv with ground truth", returncode=int(bool(bad)),
+    return dict(cmd="compare collated data_eye_tracking.csv with ground truth", returncode=int(bool(bad)),
                 seconds=0, tail=f"{len(truth)} trials compared; max |diff| {worst:.3g} s; {len(bad)} mismatches "
                                  + "; ".join(bad[:10]))
 
 
 def _session_args(pilot):
-    argv = ["atclab.py"] + (["--pilot"] if pilot else [])
+    argv = ["atclab.py", "--eyetracker", "simulated"] + (["--pilot"] if pilot else [])
     with patch.object(sys, "argv", argv):
         return task.parse_args()
 
@@ -372,6 +398,14 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
         enter(patch.object(pygame, "quit", lambda: None))
         app = task.ATCLabApp(False, args, drt_enabled=bool(args.drt), fullscreen=True, timing=sim)
         app.clock = sim                                   # fake frame pacing (dummy display is not flip-paced)
+        # Distinct launch second per participant (sessions here start < 1 s apart; the Host PC
+        # EDF names are derived from it and must be unique, as they are in the lab).
+        app.run_ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(time.time() + 3600 * int(pid)))
+        # Tracker on its own clock (offset + drift); each message costs send latency on the fake clock.
+        tracker = SimulatedTracker(sim.now, sim.wait, offset_ms=TRACKER_OFFSET_MS + 1000.0 * int(pid),
+                                   drift_ppm=TRACKER_DRIFT_PPM, seed=seed * 31 + int(pid),
+                                   send_latency_s=TRACKER_SEND_LATENCY_S, advance_fn=sim.wait)
+        app.tracker = tracker
         blocks = {str(b["name"]).upper(): b for b in task.BLOCKS}
         n_total = app._block_n_trials(blocks["CALIBRATION"]) + sum(
             app._block_n_trials(blocks[name]) for name in task.MAIN_BLOCK_NAMES)
@@ -394,8 +428,9 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
         fake_time.perf_counter = sim.now
         for name, value in (
             ("draw_response_frame", sim.draw),
-            ("run_pretrial_fixation", wait(FIXATION_S)),
-            ("run_intertrial_screen", wait(INTERTRIAL_S)),
+            ("run_pretrial_fixation", sim.show_fixation),
+            ("run_intertrial_screen", sim.show_feedback),
+            ("run_et_operator_screen", lambda *a, **k: "continue"),
             ("time", fake_time),
             ("PsychtoolboxKeyboard", lambda *a, **k: sim),
             ("run_participant_number_screen", lambda *a, **k: {"participant": int(pid)}),
@@ -420,7 +455,99 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
         raise RuntimeError(f"no b00_ALL file written for participant {pid}")
     with matches[-1].open(newline="") as f:
         rows = list(csv.DictReader(f))
-    return sim.truth, rows, wall
+    return sim.truth, rows, wall, tracker
+
+
+EVENT_MESSAGES = (("STIM_ONSET", "expected_onset_s"), ("RESPONSE", "planned_key_s"),
+                  ("FIXATION_ONSET", "fixation_onset_s"), ("FEEDBACK_ONSET", "feedback_onset_s"))
+
+
+def _trial_messages(tracker):
+    """{trialid: [(stamp_ms, line), ...]} from the tracker's session message log."""
+    out, cur = {}, None
+    for stamp, line in tracker.messages:
+        if line.startswith("TRIALID "):
+            cur = line.split()[1]
+            out[cur] = []
+        if cur is not None:
+            out[cur].append((stamp, line))
+    return out
+
+
+def check_tracker_messages(truth, rows, tracker):
+    """Message time - offset vs the true event time on the tracker clock (< 1 ms);
+    et_onset_tracker_ms (clock pair) vs truth (< 0.1 ms); exactly one message per window."""
+    msgs = _trial_messages(tracker)
+    failures, worst, n = [], defaultdict(float), Counter()
+    for g, r in zip(truth, rows):
+        tid = r["et_trialid"]
+        lines = msgs.get(tid)
+        if lines is None:
+            failures.append(f"{tid}: no TRIALID")
+            continue
+        events = dict(STIM_ONSET=g["expected_onset_s"], FIXATION_ONSET=g["fixation_onset_s"],
+                      FEEDBACK_ONSET=g["feedback_onset_s"])
+        if g["expected_response"] == "TIMEOUT":
+            events["TIMEOUT"] = g["expected_onset_s"] + float(r["deadline_s"])
+        else:
+            events["RESPONSE"] = g["planned_key_s"]
+        for word, true_s in events.items():
+            if true_s in ("", None):
+                failures.append(f"{tid} {word}: no true time")
+                continue
+            hits = [(st, ln) for st, ln in lines if (ln.split() + ["", ""])[1] == word]
+            if len(hits) != 1:
+                failures.append(f"{tid} {word}: {len(hits)} messages")
+                continue
+            stamp, line = hits[0]
+            offset_ms = int(line.split()[0])
+            err = (stamp - offset_ms) - tracker.tracker_ms_at(float(true_s))
+            worst[word] = max(worst[word], abs(err))
+            n[word] += 1
+            # Both the stamp and the offset are whole ms (floored): |err| < 1 ms, plus the
+            # tracker's drift over the offset itself (35 ppm x <= 1 s = 0.035 ms).
+            if abs(err) >= MSG_TOL_MS + abs(offset_ms) * TRACKER_DRIFT_PPM * 1e-6:
+                failures.append(f"{tid} {word}: {err:+.3f} ms")
+        onset_ms = _f(r["et_onset_tracker_ms"])
+        err = None if onset_ms is None else onset_ms - tracker.tracker_ms_at(g["expected_onset_s"])
+        worst["et_onset_tracker_ms"] = max(worst["et_onset_tracker_ms"], abs(err) if err is not None else 1e9)
+        n["et_onset_tracker_ms"] += 1
+        if err is None or abs(err) >= 0.1:
+            failures.append(f"{tid} et_onset_tracker_ms error {err}")
+        if r["et_n_msgs_in_window"] != "1":
+            failures.append(f"{tid}: {r['et_n_msgs_in_window']} messages in the response window")
+    return failures, {k: dict(n=n[k], max_abs_err_ms=round(worst[k], 6)) for k in sorted(n)}
+
+
+def check_placement(truth, rows, tracker):
+    """No blocking tracker call may overlap a response window [onset, response or deadline]."""
+    windows = []
+    for g, r in zip(truth, rows):
+        start = g["expected_onset_s"]
+        end = g["planned_key_s"] if g["expected_response"] != "TIMEOUT" else start + float(r["deadline_s"])
+        windows.append((start, float(end), r["et_trialid"]))
+    windows.sort()
+    calls = sorted(tracker.blocking_log, key=lambda c: c[1])
+    bad, j = [], 0
+    for name, t0, t1 in calls:
+        for start, end, tid in windows:
+            if t0 < end and t1 > start:
+                bad.append(f"{name} [{t0:.4f}, {t1:.4f}] overlaps {tid} [{start:.4f}, {end:.4f}]")
+    gaps = []
+    for start, end, tid in windows:
+        before = [t1 for _, _, t1 in calls if t1 <= start]
+        after = [t0 for _, t0, _ in calls if t0 >= end]
+        if before and after:
+            gaps.append(min(start - max(before), min(after) - end))
+    return bad, dict(n_blocking_calls=len(calls), n_windows=len(windows),
+                     violations=len(bad) + len(tracker.window_violations),
+                     min_clearance_ms=round(1000 * min(gaps), 3) if gaps else None,
+                     calls=dict(Counter(c[0] for c in calls)))
+
+
+GAZE_TRUTH_FIELDS = ("participant_id", "et_trialid", "block", "onset_ms", "end_ms", "first_fix_latency_aid_ms",
+                     "dwell_aid_ms", "dwell_ac1_ms", "dwell_ac2_ms", "dwell_timer_ms", "n_transitions_aid_stim",
+                     "n_blinks", "pupil_baseline", "pupil_mean")
 
 
 def _run(cmd, cwd=ROOT, timeout=1800):
@@ -444,7 +571,8 @@ def run_chain(outdir, *, pilot, n_participants):
     if steps["collate"]["returncode"] != 0:
         return steps
     steps["validate"] = _run([rscript, ROOT / "tests" / "validate_collated_data.R", data,
-                              "--allow-dummy-display", *(["--expect-pilot"] if pilot else []),
+                              "--allow-dummy-display", "--allow-no-eyetracker",  # simulated tracker
+                              *(["--expect-pilot"] if pilot else []),
                               "--expect-participants", str(n_participants)])
     dmc = outdir / "dmc"
     steps["prepare_dmc"] = _run([sys.executable, ROOT / "analysis" / "prepare_dmc_trials.py",
@@ -454,6 +582,10 @@ def run_chain(outdir, *, pilot, n_participants):
         steps["check_dmc_input"] = _run([rscript, ROOT / "analysis" / "check_dmc_input.R", snapshot])
     steps["linear_models"] = _run([rscript, ROOT / "analysis" / "check_linear_models.R", data,
                                    *(["--expect-pilot"] if pilot else ["--assert-simulated-directions"])])
+    steps["gaze_measures"] = _run([sys.executable, ROOT / "analysis" / "gaze_measures.py",
+                                   "--data", data, "--asc-dir", outdir / "output",
+                                   "--out", outdir / "gaze" / "gaze_measures.csv",
+                                   "--compare-truth", outdir / "gaze_truth.csv", *pilot_flag])
     return steps
 
 
@@ -465,25 +597,43 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
     outdir.mkdir(parents=True, exist_ok=True)
     all_truth, failures, per_label, walls, n_rows = [], [], defaultdict(Counter), {}, 0
     max_err = defaultdict(float)
+    msg_failures, msg_stats, placement, gaze_truth = [], {}, {}, []
     for pid in participants:
-        truth, rows, wall = run_participant(pid, outdir / "output", pilot=pilot, seed=seed, stub_draw=stub_draw)
+        truth, rows, wall, tracker = run_participant(pid, outdir / "output", pilot=pilot, seed=seed,
+                                                     stub_draw=stub_draw)
         walls[int(pid)] = round(wall, 2)
         n_rows += len(rows)
         all_truth += truth
         f, stats = compare_rows(truth, rows)
         failures += f
+        mf, ms = check_tracker_messages(truth, rows, tracker)
+        msg_failures += [f"p{pid} {x}" for x in mf]
+        for k, v in ms.items():
+            cur = msg_stats.setdefault(k, dict(n=0, max_abs_err_ms=0.0))
+            cur["n"] += v["n"]
+            cur["max_abs_err_ms"] = max(cur["max_abs_err_ms"], v["max_abs_err_ms"])
+        pb, pstats = check_placement(truth, rows, tracker)
+        failures += [f"p{pid} placement: {x}" for x in pb[:20]]
+        placement[int(pid)] = pstats
+        gaze_truth += [dict({k: ("" if v is None else v) for k, v in t.items() if k in GAZE_TRUTH_FIELDS},
+                            participant_id=int(pid)) for t in tracker.truth]
         for lab, s in stats.items():
             per_label[lab].update(n=s["n"], ok=s["ok"], retrieved_after_deadline=s["retrieved_after_deadline"])
             max_err[lab] = max(max_err[lab], s["max_abs_rt_err_s"])
         if verbose:
             print(f"[SIM] participant {pid}: {len(rows)} trials in {wall:.1f} s wall "
-                  f"({1000 * wall / max(1, len(rows)):.1f} ms/trial); {len(f)} row mismatches", flush=True)
+                  f"({1000 * wall / max(1, len(rows)):.1f} ms/trial); {len(f)} row mismatches; "
+                  f"{len(mf)} message-timing failures; placement {pstats['violations']} violations", flush=True)
     with (outdir / "ground_truth.csv").open("w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=GT_FIELDS)
         w.writeheader()
         w.writerows(all_truth)
+    with (outdir / "gaze_truth.csv").open("w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=GAZE_TRUTH_FIELDS)
+        w.writeheader()
+        w.writerows(gaze_truth)
     steps = run_chain(outdir, pilot=pilot, n_participants=len(participants)) if chain else {"skipped": "chain disabled"}
-    collated = outdir / "data" / "data_aid_confidence.csv"
+    collated = outdir / "data" / "data_eye_tracking.csv"
     if chain and collated.exists():
         steps["collated_vs_truth"] = compare_collated(all_truth, collated)
     chain_ok = all(v.get("returncode", 1) == 0 for v in steps.values() if isinstance(v, dict))
@@ -494,8 +644,12 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
         wall_seconds_per_participant=walls,
         ms_per_trial=round(1000 * sum(walls.values()) / max(1, n_rows), 2),
         row_mismatches=len(failures), first_mismatches=failures[:50], edge_cases=labels,
+        tracker_messages=dict(failures=len(msg_failures), first_failures=msg_failures[:20],
+                              tolerance_ms=MSG_TOL_MS, by_event=msg_stats),
+        placement=placement,
         chain={k: ({kk: vv for kk, vv in v.items()} if isinstance(v, dict) else v) for k, v in steps.items()},
-        passed=not failures and chain_ok and "skipped" not in steps,
+        passed=(not failures and not msg_failures and chain_ok and "skipped" not in steps
+                and all(p["violations"] == 0 for p in placement.values())),
     )
     (outdir / "simulation_report.json").write_text(json.dumps(report, indent=2) + "\n")
     if verbose:
@@ -509,7 +663,13 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
                     print(step["tail"][-3000:])
             else:
                 print(f"[CHAIN] {name}: {step}")
-        for line in failures[:20]:
+        print("\n[TRACKER] message time - offset vs true event time (tracker clock):")
+        for k, v in msg_stats.items():
+            print(f"  {k:<22} n={v['n']:<6} max |err| {v['max_abs_err_ms']:.4f} ms")
+        for pid, p in placement.items():
+            print(f"[PLACEMENT] p{pid}: {p['n_blocking_calls']} blocking calls, {p['n_windows']} windows, "
+                  f"{p['violations']} violations, min clearance {p['min_clearance_ms']} ms")
+        for line in failures[:20] + msg_failures[:20]:
             print("[MISMATCH]", line)
         print(f"\n[SIM] {'PASS' if report['passed'] else 'FAIL'}: {n_rows} trials, {len(failures)} mismatches; "
               f"report: {outdir / 'simulation_report.json'}")
@@ -520,7 +680,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--participants", type=int, nargs="+", default=list(DEFAULT_PARTICIPANTS))
     ap.add_argument("--outdir", type=Path, default=None, help="New output directory (default: a temp dir).")
-    ap.add_argument("--pilot", action="store_true", help="Pilot-length sessions (40 + 4 x 20 trials).")
+    ap.add_argument("--pilot", action="store_true", help="Pilot-length sessions (40 + 3 x 20 trials).")
     ap.add_argument("--seed", type=int, default=2027)
     ap.add_argument("--stub-draw", action="store_true",
                     help="Skip real frame drawing (timing logic unchanged; ~faster).")

@@ -14,16 +14,20 @@ import atclab as task
 FULLSCREEN = True
 REQUESTED_W = 1280
 REQUESTED_H = 720
-EXPORT_FINISHED_SLIDES = False
-EXPORT_DIR = "instruction_slide_images"
+EXPORT_FINISHED_SLIDES = os.environ.get("ATC_EXPORT_INSTRUCTION_SLIDES", "") == "1"
+EXPORT_DIR = os.environ.get("ATC_INSTRUCTION_SLIDE_DIR", "instruction_slide_images")
 
 random.seed(12345)
 
-HUD_TEXT_COLOR = (255, 255, 255)
-CALL_OUT_BG = (30, 30, 30)
-CALL_OUT_BORDER = (255, 255, 255)
-AID_WHITE = (255, 255, 255)
-GUIDE_COLOR       = (255, 255, 0)     # pure yellow, super bright
+# Pupil-ready display: the slides use the task's greyscale palette and background
+# (atclab.py), so task frames shown here look exactly as in the task and no slide
+# is much brighter or darker than the task screens.
+HUD_TEXT_COLOR = task.TEXT_COLOR
+CALL_OUT_BG = (150, 150, 150)
+CALL_OUT_BORDER = task.ELEMENT_COLOR
+AID_WHITE = task.AID_TEXT_COLOR
+GUIDE_COLOR = task.GUIDE_COLOR
+ELEMENT_COLOR = task.ELEMENT_COLOR
 DEBUG_TEXT = False
 
 
@@ -32,7 +36,7 @@ DEBUG_TEXT = False
 # =========================================================
 
 pygame.init()
-pygame.display.set_caption("ATC Instructions - Aid Confidence")
+pygame.display.set_caption("ATC Instructions - Eye Tracking")
 
 task.configure_display_and_scaling(
     fullscreen=FULLSCREEN,
@@ -40,7 +44,7 @@ task.configure_display_and_scaling(
     requested_h=REQUESTED_H,
 )
 
-if FULLSCREEN:
+if FULLSCREEN and os.environ.get("SDL_VIDEODRIVER") != "dummy":
     screen = pygame.display.set_mode(
         (0, 0),
         pygame.FULLSCREEN | pygame.DOUBLEBUF,
@@ -87,9 +91,10 @@ def make_font(px, bold=False):
 font = make_font(task.ui(24), bold=False)
 title_font = make_font(task.ui(36), bold=False)
 small_body_font = make_font(task.ui(30), bold=False)
-aid_label_font = make_font(task.ui(20), bold=False)
-aid_font = make_font(task.ui(32), bold=True)
-info_font = make_font(task.ui(16), bold=False)
+# Same sizes as the task's (enlarged for gaze localisation; see atclab.py layout constants).
+aid_label_font = make_font(task.ui(task.AID_LABEL_FONT_BASE), bold=False)
+aid_font = make_font(task.ui(task.AID_FONT_BASE), bold=True)
+info_font = make_font(task.ui(task.INFO_FONT_BASE), bold=False)
 label_font = make_font(task.ui(18), bold=False)
 callout_title_font = make_font(task.ui(26), bold=False)
 callout_font = make_font(task.ui(22), bold=False)
@@ -112,6 +117,20 @@ SLIDES = [
             "You’ll be shown a similar number of conflict and non-conflict pairs. "
             "You must judge whether you think each pair will conflict or not at any point during their flights.\n\n"
             "The following screens will help you get familiar with the task"
+        ),
+    },
+    {
+        "kind": "text",
+        "title": "EYE TRACKING",
+        "center_title": True,
+        "small_body": True,
+        "body": (
+            "We will record where you look on the screen with an eye tracker, a small camera below the display.\n\n"
+            "Please rest your chin on the chin rest and your forehead against the bar, and keep your head as still "
+            "as you can while the trials are running.\n\n"
+            "Before the first block, and sometimes between blocks, you will see a series of dots. Look at the centre "
+            "of each dot until it moves. The experimenter will check the camera between blocks.\n\n"
+            "You can blink as usual. If you need to move or take a break, wait until the end of a trial."
         ),
     },
     {
@@ -192,8 +211,8 @@ SLIDES = [
         "title": "AUTOMATED DECISION AID",
         "hide_title": True,
         "body": (
-            "After the first block of trials, you will be\n"
-            "assisted by an Automated Decision Aid"
+            "In some parts of this study you will be assisted\n"
+            "by an Automated Decision Aid"
         ),
     },
     {
@@ -229,66 +248,6 @@ SLIDES = [
         "automation_label": "NON-CONF",
     },
     {
-        "kind": "black_text",
-        "body": "AUTOMATION CONFIDENCE",
-    },
-    {
-        "kind": "confidence_example",
-        "title": "AUTOMATION CONFIDENCE",
-        "hide_title": True,
-        "body": (
-            "In some blocks, the automation will also\n"
-            "show how confident it is that its\n"
-            "recommendation is correct"
-        ),
-        "automation_label": "CONFLICT",
-        "confidence": 92,
-        "side": "left",
-        "callout_title": "Confidence",
-    },
-    {
-        "kind": "confidence_example",
-        "title": "AUTOMATION CONFIDENCE",
-        "hide_title": True,
-        "body": (
-            "The bar fills from 50% (empty: a guess)\n"
-            "to 100% (full: certain). The number\n"
-            "beside the bar shows the same value.\n\n"
-            "Here, the automation is less confident\n"
-            "in its recommendation"
-        ),
-        "automation_label": "NON-CONF",
-        "confidence": 61,
-        "side": "right",
-        "callout_title": "Confidence",
-    },
-    {
-        "kind": "confidence_example",
-        "title": "AUTOMATION CONFIDENCE",
-        "hide_title": True,
-        "body": (
-            "In other blocks, the automation will not\n"
-            "show its confidence. The bar will stay\n"
-            "empty and display '##%'. You should\n"
-            "ignore it in those blocks"
-        ),
-        "automation_label": "CONFLICT",
-        "confidence": None,
-        "side": "left",
-        "callout_title": "No confidence shown",
-    },
-    {
-        "kind": "text",
-        "title": "AUTOMATION CONFIDENCE",
-        "center_title": True,
-        "small_body": True,
-        "body": (
-            "Before each block, you will be told whether the automation will show its confidence in that block.\n\n"
-            "The automation is not perfect, and it will sometimes make incorrect recommendations. "
-            "Deciding whether each pair is a conflict or a non-conflict is always your responsibility."
-        ),
-    },
-    {
         "kind": "text",
         "title": "PERFORMANCE",
         "center_title": True,
@@ -321,13 +280,13 @@ SLIDES = [
 
 def draw_nav_button(surface, rect, label, enabled=True):
     if enabled:
-        pygame.draw.rect(surface, (50, 50, 50), rect, 0, border_radius=task.ui(8))
+        pygame.draw.rect(surface, (150, 150, 150), rect, 0, border_radius=task.ui(8))
         pygame.draw.rect(surface, HUD_TEXT_COLOR, rect, max(1, task.ui(3)), border_radius=task.ui(8))
         label_col = HUD_TEXT_COLOR
     else:
-        pygame.draw.rect(surface, (35, 35, 35), rect, 0, border_radius=task.ui(8))
+        pygame.draw.rect(surface, (128, 128, 128), rect, 0, border_radius=task.ui(8))
         pygame.draw.rect(surface, (110, 110, 110), rect, max(1, task.ui(2)), border_radius=task.ui(8))
-        label_col = (140, 140, 140)
+        label_col = (100, 100, 100)
 
     text_surf = font.render(label, True, label_col)
     text_rect = text_surf.get_rect(center=rect.center)
@@ -469,11 +428,11 @@ AUTO_NONCONF_TRIAL = make_example_trial(conflict=False, automation="NON-CONF")
 # =========================================================
 
 def draw_info_box_custom(surface, callsign, speed_label, topleft,
-                         text_color=(255, 255, 255)):
+                         text_color=ELEMENT_COLOR):
 
-    pad_x = task.ui(1)
-    pad_y = task.ui(1)
-    line_gap = task.ui(4)
+    pad_x = task.ui(task.INFO_PADDING_BASE)
+    pad_y = task.ui(task.INFO_PADDING_BASE)
+    line_gap = task.ui(task.INFO_LINE_GAP_BASE)
 
     cs_surf = info_font.render(str(callsign), True, text_color)
     type_surf = info_font.render("B737", True, text_color)
@@ -528,11 +487,7 @@ def draw_masked_aid_banner_custom(surface, y):
     }
     
     
-def draw_aid_banner_custom(surface, label, y, confidence_state=None):
-    """
-    Aid banner as in the task. confidence_state (see task.confidence_display_state)
-    adds the confidence row: {"draw": True, "masked": bool, "confidence": int|None}.
-    """
+def draw_aid_banner_custom(surface, label, y):
     label_up = str(label).upper()
     task.draw_aid_banner_top_center(
         surface,
@@ -548,23 +503,9 @@ def draw_aid_banner_custom(surface, label, y, confidence_state=None):
     surf2 = aid_font.render(label_up, True, AID_WHITE)
     rect2 = surf2.get_rect(midtop=(task.SCREEN_WIDTH // 2, rect1.bottom + 2))
 
-    confidence_rect = None
-    if confidence_state and confidence_state.get("draw"):
-        # Same geometry as task.draw_aid_banner_top_center's confidence row.
-        confidence_rect = task.draw_confidence_bar(
-            surface,
-            aid_label_font,
-            center_x=task.SCREEN_WIDTH // 2,
-            top=rect2.bottom + task.ui(task.CONF_BAR_GAP_BASE),
-            confidence=confidence_state.get("confidence"),
-            masked=bool(confidence_state.get("masked")),
-            fg=AID_WHITE,
-        )
-
     return {
         "label_rect": rect1,
         "value_rect": rect2,
-        "confidence_rect": confidence_rect,
     }
 
 
@@ -608,7 +549,7 @@ def draw_blank_radar_instructions(surface, trial, cx, cy, border_color=None):
         )
 
 def draw_trial_snapshot(surface, trial, *, timer_text="9.8s", trial_text="Trial 1/40",
-                        show_aid_banner=True, masked_banner=False, confidence_state=None):
+                        show_aid_banner=True, masked_banner=False):
     surface.fill(task.BG_COLOR)
     surface.set_clip(None)
 
@@ -648,8 +589,8 @@ def draw_trial_snapshot(surface, trial, *, timer_text="9.8s", trial_text="Trial 
     pygame.draw.line(surface, task.AC1_CIRCLE_COLOR, (x1, y1), (f1_x, f1_y), max(1, task.ui(1)))
     pygame.draw.line(surface, task.AC2_CIRCLE_COLOR, (x2, y2), (f2_x, f2_y), max(1, task.ui(1)))
 
-    pygame.draw.circle(surface, (255, 255, 255), (f1_x, f1_y), task.ui(2), 0)
-    pygame.draw.circle(surface, (255, 255, 255), (f2_x, f2_y), task.ui(2), 0)
+    pygame.draw.circle(surface, ELEMENT_COLOR, (f1_x, f1_y), task.ui(2), 0)
+    pygame.draw.circle(surface, ELEMENT_COLOR, (f2_x, f2_y), task.ui(2), 0)
 
     fl1 = int(trial.ac1_fl)
     fl2 = int(trial.ac2_fl)
@@ -721,9 +662,7 @@ def draw_trial_snapshot(surface, trial, *, timer_text="9.8s", trial_text="Trial 
             task.ui(task.MASKED_AID_BANNER_Y),
         )
     elif show_aid_banner and trial.automation is not None:
-        aid_meta = draw_aid_banner_custom(
-            surface, str(trial.automation), task.ui(20), confidence_state=confidence_state
-        )
+        aid_meta = draw_aid_banner_custom(surface, str(trial.automation), task.ui(20))
 
     if DEBUG_TEXT:
         dbg = font.render("DEBUG TEXT", True, (255, 0, 0))
@@ -1183,7 +1122,7 @@ def draw_display_focus(surface, meta, focus):
         if meta.get("aid_meta") and meta["aid_meta"].get("value_rect"):
             draw_callout(
                 surface,
-                "After the first block, the aid's\nrecommendation appears here",
+                "In automation blocks, the aid's\nrecommendation appears here",
                 (task.ui(80), task.ui(90)),
                 meta["aid_meta"]["value_rect"].midbottom,
                 align="left",
@@ -1242,7 +1181,7 @@ def draw_display_focus(surface, meta, focus):
         draw_callout_multi(
             surface,
             "Info blocks show information \nabout the aircraft, including:\n\nCALLSIGN (e.g., KZB238)\nAIRCRAFT TYPE (e.g., B737)\nFLIGHT LEVEL (e.g., 370>370)\nAIRSPEED (e.g., 588 knots)",
-            (task.ui(700), task.ui(200)),
+            (task.ui(780), task.ui(430)),   # below the (enlarged) info blocks
             [meta["box1_rect"].midright, meta["box2_rect"].midright],
             align="left",
             title="Info block",
@@ -1274,8 +1213,8 @@ def draw_display_focus(surface, meta, focus):
     elif focus == "airspeed":
         draw_callout(
             surface,
-            "This aircraft is travelling at \n588 knots (nautical miles per hour)",
-            (task.ui(620), task.ui(200)),
+            f"This aircraft is travelling at \n{DISPLAY_TRIAL.ac2_speed:.0f} knots (nautical miles per hour)",
+            (task.ui(780), task.ui(430)),
             (
                 meta["box2_rect"].right - task.ui(10),
                 meta["box2_rect"].bottom - task.ui(8) - info_font.get_height() // 2,
@@ -1489,7 +1428,8 @@ def draw_display_focus_slide(surface, slide):
 
 
 def draw_black_text_slide(surface, slide):
-    surface.fill((0, 0, 0))
+    # Section headers: task background (not black) for the pupil-ready display.
+    surface.fill(task.BG_COLOR)
 
     rect = pygame.Rect(
         task.ui(120),
@@ -1497,7 +1437,7 @@ def draw_black_text_slide(surface, slide):
         task.SCREEN_WIDTH - task.ui(240),
         task.SCREEN_HEIGHT - task.ui(240),
     )
-    draw_wrapped_centered_block(surface, title_font, slide["body"], rect, color=(255, 255, 255))
+    draw_wrapped_centered_block(surface, title_font, slide["body"], rect, color=HUD_TEXT_COLOR)
     
     
 def draw_conflict_1_slide(surface, slide):
@@ -1714,37 +1654,6 @@ def draw_automation_example_slide(surface, slide):
     )
 
 
-def draw_confidence_example_slide(surface, slide):
-    trial = AUTO_CONFLICT_TRIAL if slide["automation_label"] == "CONFLICT" else AUTO_NONCONF_TRIAL
-    conf = slide.get("confidence")
-    state = {"draw": True, "masked": conf is None, "confidence": conf}
-
-    meta = draw_trial_snapshot(
-        surface,
-        trial,
-        timer_text="9.8s",
-        trial_text="Trial 1/40",
-        show_aid_banner=True,
-        masked_banner=False,
-        confidence_state=state,
-    )
-
-    aid_meta = meta.get("aid_meta") or {}
-    target_rect = aid_meta.get("confidence_rect") or aid_meta.get("value_rect")
-    if target_rect is None:
-        return
-    # Left-side boxes sit below the guide cross so they never cover the aircraft.
-    box_topleft = (task.ui(760), task.ui(150)) if slide.get("side") == "right" else (task.ui(60), task.ui(470))
-    draw_callout(
-        surface,
-        slide["body"],
-        box_topleft,
-        target_rect.midbottom,
-        align="left",
-        title=slide.get("callout_title", "Confidence"),
-    )
-
-
 def draw_slide(surface, idx):
     slide = SLIDES[idx]
     kind = slide["kind"]
@@ -1771,8 +1680,6 @@ def draw_slide(surface, idx):
         draw_automation_intro_2_slide(surface, slide)
     elif kind == "automation_example":
         draw_automation_example_slide(surface, slide)
-    elif kind == "confidence_example":
-        draw_confidence_example_slide(surface, slide)
     else:
         raise ValueError(f"Unknown slide kind: {kind}")
 

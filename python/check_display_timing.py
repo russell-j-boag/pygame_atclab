@@ -1,10 +1,11 @@
-"""Display timing check for the ATC aid-confidence task (run on every collection PC).
+"""Display timing check for the ATC eye-tracking task (run on every collection PC).
 
 Creates the task window exactly as the task does (display_timing.create_task_display:
 one SCALED fullscreen window with vsync, verified with the PTB clock), then renders
-real response frames (moving aircraft, aid banner, confidence bar; cycling through
-the four confidence conditions) with the task's own response-loop pacing for
---seconds, timestamping every flip with PTB GetSecs.
+real response frames (moving aircraft, enlarged data blocks, the large aid banner;
+cycling through MANUAL (masked banner), AUTOMATION1 (95%) and AUTOMATION2 (65%))
+with the task's own response-loop pacing for --seconds, timestamping every flip
+with PTB GetSecs.
 
 PASS requires all of:
   * display sync verified (sync_mode == vsync_verified),
@@ -39,7 +40,7 @@ from display_timing import SYNC_VERIFIED, create_task_display  # noqa: E402
 LATE_LIMIT_FRACTION = 0.01
 DRAW_LIMIT_FRACTION = 0.5
 TRIAL_SECONDS = 3.0
-CONDITIONS = ("aligned", "over", "under", "none")
+BLOCKS = ("MANUAL", "AUTOMATION1", "AUTOMATION2")
 
 
 def _ptb_clock():
@@ -48,25 +49,24 @@ def _ptb_clock():
 
 
 def _fonts():
+    """The task's own font sizes (ATCLabApp) and the AOI layout derived from them."""
     font_path = Path(task.__file__).resolve().parent / "fonts" / "Roboto-Light.ttf"
     font = pygame.font.Font(str(font_path), max(14, task.ui(24)))
-    info_font = pygame.font.Font(str(font_path), max(10, task.ui(16)))
-    aid_label_font = pygame.font.Font(str(font_path), max(12, task.ui(20)))
-    aid_font = pygame.font.Font(str(font_path), max(18, task.ui(32)))
+    info_font = pygame.font.Font(str(font_path), max(10, task.ui(task.INFO_FONT_BASE)))
+    aid_label_font = pygame.font.Font(str(font_path), max(12, task.ui(task.AID_LABEL_FONT_BASE)))
+    aid_font = pygame.font.Font(str(font_path), max(18, task.ui(task.AID_FONT_BASE)))
     aid_font.set_bold(True)
+    task.configure_aoi_layout(info_font, aid_label_font, aid_font, font)
     return font, info_font, aid_label_font, aid_font
 
 
 def example_trial(index):
-    """A real aided trial (as run_trials builds it), cycling condition and conflict status."""
-    cond = CONDITIONS[index % len(CONDITIONS)]
-    block = next(name for name, c in task.CONFIDENCE_CONDITION_BY_BLOCK.items() if c == cond)
+    """A real trial (as run_trials builds it, AOI constraint included), cycling block and conflict status."""
+    block = BLOCKS[index % len(BLOCKS)]
     task.apply_block_settings(next(b for b in task.BLOCKS if b["name"] == block))
-    # Use a pilot-sized block: the confidence generator needs enough trials to hit its
-    # block-level mean/r tolerances (a 4-trial block cannot, e.g. in the 'over' condition).
-    n = task.PILOT_AIDED_BLOCK_N_TRIALS
-    sched = task.build_block_schedule(n, automation_on=True, aid_acc=task.AID_ACCURACY,
-                                      confidence_condition=cond)[index % n]
+    acc = task.AID_ACCURACY_BY_BLOCK[block]
+    n = task.PILOT_MAIN_BLOCK_N_TRIALS
+    sched = task.build_block_schedule(n, automation_on=acc is not None, aid_acc=acc or 1.0)[index % n]
     return task.build_atc_trial(
         x_dim=task.SCREEN_WIDTH, aspect_ratio=task.SCREEN_HEIGHT / task.SCREEN_WIDTH, angle_deg=90.0,
         speed_range=(400, 650), mu_low_start=2.5, mu_high_start=7.5, doms_sd=0.5,
@@ -76,7 +76,6 @@ def example_trial(index):
         flight_level=370, default_deadline=task.DEADLINE_SEC, callsigns=None,
         enforce_unique_callsigns=False, used_callsigns=None, pm_prop=0.0, staircase=None,
         is_conflict_target=sched["is_conflict_target"], aid_correct=sched["aid_correct"],
-        aid_confidence=sched["aid_confidence"], confidence_condition=cond,
     )
 
 

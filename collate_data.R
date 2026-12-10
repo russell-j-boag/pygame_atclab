@@ -13,10 +13,18 @@ output_dir <- if (length(args) >= 2L) args[[2L]] else "data"
 drop_pilot <- function(paths) {
   if (include_pilot) paths else paths[!grepl("_PILOT_", basename(paths), fixed = TRUE)]
 }
-confidence_columns <- c(
-  "counterbalance_row", "condition_order_idx", "block_order", "pilot",
-  "confidence_condition", "aid_confidence", "aid_confidence_shown",
-  "conf_target_mean", "conf_target_r", "followed_aid"
+design_columns <- c(
+  "counterbalance_row", "condition_order_idx", "block_order", "pilot", "followed_aid"
+)
+# Eye tracking (python/eyetracker.py) and screen geometry / padded AOIs at onset
+# (x, y, w, h px; vx, vy px/s): the moving aircraft AOIs are exact from these.
+et_columns <- c(
+  "et_mode", "edf_file", "et_trialid", "et_clock_getsecs_s", "et_clock_tracker_ms",
+  "et_clock_gap_ms", "et_onset_tracker_ms", "et_msg_max_send_ms", "et_n_msgs_in_window"
+)
+geometry_columns <- c(
+  "screen_width_px", "screen_height_px", "screen_width_cm", "view_distance_cm",
+  "px_per_deg", "aoi_pad_deg", "aoi_pad_px", "aoi_rejections"
 )
 dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 timing_audit_columns <- c(
@@ -44,7 +52,8 @@ library("purrr")
 # as read_csv would guess them.
 verbatim_columns <- c(
   "stimulus_onset_s", "response_timestamp_s", "response_readout_delay_s",
-  "rt_s", "rt_ms", "max_flip_interval_s", "flash_onsets", "flash_rts"
+  "rt_s", "rt_ms", "max_flip_interval_s", "flash_onsets", "flash_rts",
+  "et_clock_getsecs_s", "et_clock_tracker_ms", "et_onset_tracker_ms"
 )
 read_results <- function(path) {
   raw <- read_csv(path, col_types = cols(.default = col_character()), na = c("", "NA"))
@@ -99,7 +108,7 @@ str(dat)
 length(unique(dat$participant_id))
 
 # Save master CSV
-write_csv(dat, file.path(output_dir, "data_aid_confidence_all.csv"))
+write_csv(dat, file.path(output_dir, "data_eye_tracking_all.csv"))
 
 # To make the data more manageable, take a subset of relevant columns 
 dat <- latest_per_participant %>%
@@ -120,9 +129,12 @@ dat <- latest_per_participant %>%
     rt_s,
     correct,
     feedback,
-    any_of(confidence_columns),
+    any_of(design_columns),
     any_of(timing_audit_columns),
-    any_of(analysis_columns)
+    any_of(analysis_columns),
+    any_of(et_columns),
+    any_of(geometry_columns),
+    starts_with("aoi_")
   ) %>%
   # Contiguous per-participant trial index over the whole session, in presented order.
   arrange(participant_id, block_idx, trial_idx) %>%
@@ -140,7 +152,7 @@ str(dat)
 # View(dat)
 
 # Save master CSV
-write_csv(dat, file.path(output_dir, "data_aid_confidence.csv"))
+write_csv(dat, file.path(output_dir, "data_eye_tracking.csv"))
 
 
 # 2) Collate post-block questionnaire files -------------------------------
@@ -182,7 +194,7 @@ str(dat)
 # View(dat)
 
 # Save master CSV
-write_csv(dat, file.path(output_dir, "data_aid_confidence_postblock_all.csv"))
+write_csv(dat, file.path(output_dir, "data_eye_tracking_postblock_all.csv"))
 
 
 # 3) Collate post-block accuracy slider files -----------------------------
@@ -224,30 +236,30 @@ str(dat)
 # View(dat)
 
 # Save master CSV
-write_csv(dat, file.path(output_dir, "data_aid_confidence_sliders_all.csv"))
+write_csv(dat, file.path(output_dir, "data_eye_tracking_sliders_all.csv"))
 
 
-# 4) Collate per-block confidence summaries --------------------------------
-# Summaries are kept only for the runs selected in step 1 (same participant and
-# run timestamp as the chosen b00_ALL file).
+# 4) Collate per-launch eye-tracker block logs ------------------------------
+# One *_EYETRACKING.csv per task launch (one row per block: EDF host/local name,
+# transfer status, calibration/validation and drift-check results, tracker
+# settings); kept for the runs selected in step 1.
 
 run_prefixes <- sub("_b00_ALL\\.csv$", "", basename(selected_trial_runs$path))
-summary_files <- drop_pilot(list.files(
+et_files <- drop_pilot(list.files(
   input_dir,
-  pattern = "^results_.*_CONFIDENCE_SUMMARY\\.csv$",
+  pattern = "^results_.*_EYETRACKING\\.csv$",
   full.names = TRUE
 ))
-summary_files <- summary_files[
-  vapply(basename(summary_files), function(f) any(startsWith(f, paste0(run_prefixes, "_b"))), logical(1))
-]
-print(summary_files)
+et_files <- et_files[basename(et_files) %in% paste0(run_prefixes, "_EYETRACKING.csv")]
+print(et_files)
 
-conf_summary <- if (length(summary_files) > 0L) {
-  bind_rows(lapply(summary_files, read_csv, show_col_types = FALSE))
+et_blocks <- if (length(et_files) > 0L) {
+  bind_rows(lapply(et_files, read_csv, show_col_types = FALSE,
+                   col_types = cols(.default = col_character())))
 } else {
   tibble()
 }
-write_csv(conf_summary, file.path(output_dir, "data_aid_confidence_summary.csv"))
+write_csv(et_blocks, file.path(output_dir, "data_eye_tracking_tracker_blocks.csv"))
 
 
 # 5) Collate per-launch display checks (vsync verification) ----------------
@@ -269,4 +281,4 @@ display_checks <- if (length(display_files) > 0L) {
 } else {
   tibble()
 }
-write_csv(display_checks, file.path(output_dir, "data_aid_confidence_display_checks.csv"))
+write_csv(display_checks, file.path(output_dir, "data_eye_tracking_display_checks.csv"))

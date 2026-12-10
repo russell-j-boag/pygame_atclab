@@ -14,7 +14,14 @@ __pycache__/
 output/*
 plots/*
 data/*
-aid_confidence_stimulus_screenshots/
+eye_tracking_stimulus_screenshots/
+instruction_slide_images/
+analysis_outputs/
+
+# Eye-tracking recordings (participant data: never commit)
+*.edf
+*.EDF
+*.asc
 
 # Optional extraction of the canonical historical source ZIP
 source_archives/semester1_2026/extracted/

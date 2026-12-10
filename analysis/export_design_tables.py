@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export the Exp 1 design (from python/atclab.py) for the R validators.
+"""Export the eye-tracking ATC design (from python/atclab.py) for the R validators.
 
 Writes analysis/counterbalance_table.csv and analysis/design_constants.json.
 tests/test_validation_pipeline.py fails if these files are stale, so re-run
@@ -46,21 +46,22 @@ def design_constants() -> dict:
         source="python/atclab.py",
         cycle_n=task.COUNTERBALANCE_CYCLE_N,
         calibration_block="CALIBRATION",
+        manual_block="MANUAL",
         main_blocks=list(task.MAIN_BLOCK_NAMES),
         n_trials={"full": {name: int(blocks[name]["N_TRIALS"]) for name in blocks},
                   "pilot": {"CALIBRATION": task.PILOT_CALIBRATION_N_TRIALS,
-                            **{n: task.PILOT_AIDED_BLOCK_N_TRIALS for n in task.MAIN_BLOCK_NAMES}}},
-        aid_accuracy=task.AID_ACCURACY,
+                            **{n: task.PILOT_MAIN_BLOCK_N_TRIALS for n in task.MAIN_BLOCK_NAMES}}},
+        aid_accuracy_by_block={name: acc for name, acc in task.AID_ACCURACY_BY_BLOCK.items() if acc is not None},
+        masked_banner_blocks=[name for name, b in blocks.items() if b.get("MASKED_AID_BANNER_ON")],
         deadline_s=task.DEADLINE_SEC,
         doms_threshold_nm=task.DOMS_THRESHOLD_NM,
-        confidence_condition_by_block=dict(task.CONFIDENCE_CONDITION_BY_BLOCK),
-        confidence_conditions={k: dict(v) for k, v in task.CONFIDENCE_CONDITIONS.items()},
-        confidence_target_r=task.CONFIDENCE_TARGET_R,
-        confidence_r_tolerance=task.CONFIDENCE_R_TOLERANCE,
-        confidence_mean_tolerance=task.CONFIDENCE_MEAN_TOLERANCE,
-        confidence_range=[task.CONFIDENCE_MIN, task.CONFIDENCE_MAX],
         aid_labels={"CONFLICT": "conflict", "NON-CONF": "nonconflict"},
         responses=["conflict", "nonconflict"],
+        aoi_names=list(task.AOI_NAMES),
+        aoi_pad_deg=task.AOI_PAD_DEG,
+        aoi_separated_pairs=[["AC1", "AC2"], ["AC1", "AID"], ["AC2", "AID"]],
+        eyetracker_modes=list(task.ET_MODES),
+        edf_transfer_ok={"eyelink": "ok", "simulated": "simulated_asc", "dummy": "dummy_no_file"},
     )
 
 

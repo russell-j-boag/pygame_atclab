@@ -21,7 +21,7 @@ validate_block <- function(block) {
   
   b <- toupper(trimws(block))
   
-  valid <- c("CALIBRATION", "AID_NOCONF", "AID_ALIGNED", "AID_OVER", "AID_UNDER")
+  valid <- c("CALIBRATION", "MANUAL", "AUTOMATION1", "AUTOMATION2")
   
   if (!(b %in% valid)) {
     stop(
@@ -52,16 +52,25 @@ run_instructions <- function(atclab_script = "python/instructions.py",
 
 # Helper function to run task
 #
-# The full session (no `block`) runs CALIBRATION then the four aided blocks in
-# the participant's counterbalanced order; the participant number is typed on
-# the first pygame screen. Block lengths, aid accuracy (80%) and confidence
-# conditions are defined in python/atclab.py, so `n_trials`, `automation_on`
-# and `automation_acc` do not change the session (each block sets its own).
-# `pilot = TRUE` runs a short session (40 calibration trials, 20 per aided
-# block) whose output files carry a _PILOT_ tag.
+# The full session (no `block`) runs CALIBRATION (300 trials) then MANUAL,
+# AUTOMATION1 (95% aid) and AUTOMATION2 (65% aid), 200 trials each, in the
+# participant's counterbalanced order; the participant number is typed on the
+# first pygame screen. Block lengths and aid accuracies are defined in
+# python/atclab.py, so `n_trials`, `automation_on` and `automation_acc` do not
+# change the session (each block sets its own).
+# `pilot = TRUE` runs a short session (40 calibration trials, 20 per main block)
+# whose output files carry a _PILOT_ tag.
 # The task window is vsync-locked and verified at launch; if verification fails
 # the task stops with a [DISPLAY TIMING ERROR]. `allow_no_vsync = TRUE` is for
 # development only (rows then record display_sync = "unverified_override").
+#
+# Eye tracking: `eyetracker = "eyelink"` (default; data collection) connects to
+# the EyeLink Host PC at `eyelink_ip` and stops with an [EYE TRACKER ERROR] if it
+# cannot. "simulated" runs without pylink or a tracker (Mac pilots; writes a
+# synthetic .asc per block), "dummy" uses pylink's dummy mode, "none" records no
+# gaze. `screen_width_cm` (visible image width) and `view_distance_cm` (eye to
+# screen at the chin rest) set pixels per degree for the AOI padding: MEASURE
+# them in the lab; the defaults (53 / 60 cm) are placeholders.
 run_atclab <- function(n_trials         = 20,
                        seed             = NULL,
                        conda_env        = "r-pygame",
@@ -76,6 +85,10 @@ run_atclab <- function(n_trials         = 20,
                        block            = NULL,
                        pilot            = FALSE,
                        allow_no_vsync   = FALSE,
+                       eyetracker       = "eyelink",
+                       eyelink_ip       = "100.1.1.1",
+                       screen_width_cm  = 53,
+                       view_distance_cm = 60,
                        extra_args       = NULL) {
   stopifnot(file.exists(atclab_script))
   stopifnot(is.numeric(n_trials), length(n_trials) == 1, n_trials > 0)
@@ -83,6 +96,10 @@ run_atclab <- function(n_trials         = 20,
   stopifnot(is.logical(automation_on), length(automation_on) == 1)
   stopifnot(is.logical(pilot), length(pilot) == 1)
   stopifnot(is.logical(allow_no_vsync), length(allow_no_vsync) == 1)
+  eyetracker <- match.arg(eyetracker, c("eyelink", "simulated", "dummy", "none"))
+  stopifnot(is.character(eyelink_ip), length(eyelink_ip) == 1)
+  stopifnot(is.numeric(screen_width_cm), length(screen_width_cm) == 1, screen_width_cm > 0)
+  stopifnot(is.numeric(view_distance_cm), length(view_distance_cm) == 1, view_distance_cm > 0)
   stopifnot(is.numeric(automation_acc), length(automation_acc) == 1,
             automation_acc >= 0, automation_acc <= 1)
   
@@ -107,6 +124,13 @@ run_atclab <- function(n_trials         = 20,
     warning("allow_no_vsync = TRUE: display timing is NOT verified (development only).")
     args <- c(args, "--allow-no-vsync")
   }
+
+  if (eyetracker != "eyelink") {
+    warning("eyetracker = '", eyetracker, "': no EyeLink recording (pilot / development only).")
+  }
+  args <- c(args, "--eyetracker", eyetracker, "--eyelink-ip", eyelink_ip,
+            "--screen-width-cm", as.character(screen_width_cm),
+            "--view-distance-cm", as.character(view_distance_cm))
   
   if (!is.null(seed)) {
     args <- c(args, "--seed", as.character(seed))
@@ -150,12 +174,11 @@ run_atclab <- function(n_trials         = 20,
 }
 
 # # You can run one block at a time by selecting a specific block
-# # (aided blocks reuse the participant's latest CALIBRATION DOMS summary):
+# # (main blocks reuse the participant's latest CALIBRATION DOMS summary):
 # run_atclab(block = "CALIBRATION")
-# run_atclab(block = "AID_NOCONF")
-# run_atclab(block = "AID_ALIGNED")
-# run_atclab(block = "AID_OVER")
-# run_atclab(block = "AID_UNDER")
+# run_atclab(block = "MANUAL")
+# run_atclab(block = "AUTOMATION1")
+# run_atclab(block = "AUTOMATION2")
 #
-# # Short pilot session (files tagged _PILOT_):
-# run_atclab(pilot = TRUE)
+# # Short pilot session (files tagged _PILOT_), e.g. on a Mac without the tracker:
+# run_atclab(pilot = TRUE, eyetracker = "simulated", allow_no_vsync = TRUE)

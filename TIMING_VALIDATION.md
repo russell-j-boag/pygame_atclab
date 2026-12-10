@@ -1,9 +1,9 @@
-# Timing and data validation — Exp 1 (ATC aid confidence)
+# Timing and data validation — ATC eye tracking (EyeLink)
 
 This is the checklist for validating response timing, display timing and the
-analysis-ready data on each **Windows lab PC** before data collection (macOS
-notes at the end). It takes about 20 minutes per PC. Send back the three items
-listed in step 6.
+analysis-ready data on each **Windows lab PC** before data collection, plus the
+EyeLink set-up (step 7; macOS notes at the end). It takes about 40 minutes per
+PC. Send back the items listed in step 6.
 
 What the task guarantees (contract `ptb_queue_flip_v1`, see
 `CODEX_RT_TIMING_PORT_GUIDE.md`):
@@ -34,16 +34,24 @@ python tests/simulate_sessions.py                # 3 full-length simulated parti
 with a simulated keyboard. It injects presses before onset, keys held across onset,
 double presses, 8/20/50 ms readout stalls, responses at onset, responses under 200 ms,
 responses 1 µs before the deadline that are read after it, responses at or after the
-deadline, and timeouts. It then checks every row against ground truth (|error| < 1e-9 s),
-and runs collation, the validator, the DMC preparer and checks, and the linear-model
-checks. The report is written to `<outdir>/simulation_report.json`.
+deadline, and timeouts. The simulated eye tracker runs on its own clock (GetSecs ×
+1000 + an offset + 35 ppm drift) and each message costs 0.2 ms. The script checks every
+row against ground truth (|error| < 1e-9 s); every tracker message (`STIM_ONSET`,
+`RESPONSE` / `TIMEOUT`, `FIXATION_ONSET`, `FEEDBACK_ONSET`: message time − offset
+recovers the true event time on the tracker clock within 1 ms) and `et_onset_tracker_ms`
+(< 0.1 ms); that no blocking tracker call overlaps any response window; then runs
+collation, the validator, the DMC preparer and checks, the linear-model checks, and
+`analysis/gaze_measures.py` on the simulated ASC files against the tracker's true gaze
+measures. The report is written to `<outdir>/simulation_report.json`.
 
 ---
 
 ## 1. Setup (once per PC)
 
 - Run `0-setup_pygame.R` in R/RStudio (it creates the `r-pygame` environment
-  with `psychtoolbox==3.0.22.2`).
+  with `psychtoolbox==3.0.22.2` and `sr-research-pylink==2.2.596.0`).
+- Install SR Research's **EyeLink Developers Kit** (it provides `edf2asc` and the
+  EyeLink network drivers; Data Viewer also converts EDFs).
 - **Windows:** no special permissions are needed.
   - Use a **wired USB keyboard**, not Bluetooth or a wireless dongle.
   - Run the display at its native resolution.
@@ -105,11 +113,11 @@ then say `unverified_override`, and the validator rejects them.)
 ## 4. Pilot session with deliberate behaviours
 
 ```r
-run_atclab(pilot = TRUE)          # enter participant number 999
+run_atclab(pilot = TRUE, screen_width_cm = <measured>, view_distance_cm = <measured>)  # participant 999
 ```
 
-The pilot has 40 CALIBRATION trials and then 20 trials in each of the 4 aided
-blocks. Follow this script, and note the block and trial number of each
+The pilot has 40 CALIBRATION trials and then 20 trials in each of the 3 main
+blocks, with the EyeLink recording (do step 7 first). Follow this script, and note the block and trial number of each
 behaviour (the trial counter is on screen):
 
 | # | Do this | Expected in the data |
@@ -119,17 +127,18 @@ behaviour (the trial counter is on screen):
 | c | On 2 trials, press both keys in quick succession. | `response` is the first key. The second is ignored. |
 | d | On ≥ 3 trials, respond as fast as you can (anticipate the onset). | Some `rt_s` < 0.200 are kept in the raw data. The validator reports them under `answered_lt_200ms`, and the analyses exclude them (RT200 rule). |
 | e | Let ≥ 3 trials time out (no key for 10 s). | `response = TIMEOUT`, `feedback = TOO SLOW`, and `rt_s`, `response_timestamp_s` and `correct` are blank. |
-| f | In one aided block, after ~5 trials, press **Alt+Q** (Option+Q on a Mac). Esc is deliberately ignored by this task. | That block ends early: the trial in progress is discarded, and the session carries on with the post-block questions and the next block. The validator WARNs `truncated`, and the DMC preparer lists the block under `truncated_blocks`. |
+| f | In one main block, after ~5 trials, press **Alt+Q** (Option+Q on a Mac). Esc is deliberately ignored by this task. | That block ends early: the trial in progress is discarded, and the session carries on with the post-block questions and the next block. The validator WARNs `truncated`, and the DMC preparer lists the block under `truncated_blocks`. |
 | g | Finish the session. | All `b00_ALL` files are written. |
 
 After the session, check the resume path for the block you cut short:
 
 ```r
-run_atclab(pilot = TRUE, block = "AID_OVER")     # use the block truncated in (f)
+run_atclab(pilot = TRUE, block = "AUTOMATION1")  # use the block truncated in (f)
 ```
 
 The console should print `Loaded CALIBRATION DOMS params from disk` and write
-`results_p999_<new timestamp>_PILOT_b01_AID_OVER.csv` (one 20-trial block).
+`results_p999_<new timestamp>_PILOT_b01_AUTOMATION1.csv` (one 20-trial block), with
+its own EDF and `_EYETRACKING.csv` (calibration runs again for a single-block launch).
 
 **Known limitation:** `collate_data.R` collates the most recent `b00_ALL` file per
 participant. A block re-run on its own writes per-block files only, and these must
@@ -146,6 +155,9 @@ system2(py, c("analysis/prepare_dmc_trials.py", "--data", "data/pilot_check",
               "--out", "data/pilot_check/dmc", "--include-pilot"))
 system2(rscript, c("analysis/check_dmc_input.R", "data/pilot_check/dmc/<snapshot id printed above>"))
 system2(rscript, c("analysis/check_linear_models.R", "data/pilot_check", "--expect-pilot"))
+# after converting each pilot EDF with edf2asc (step 7):
+system2(py, c("analysis/gaze_measures.py", "--data", "data/pilot_check", "--asc-dir", "output",
+              "--out", "data/pilot_check/gaze_measures.csv", "--include-pilot"))
 ```
 
 **PASS criteria:**
@@ -169,7 +181,13 @@ system2(rscript, c("analysis/check_linear_models.R", "data/pilot_check", "--expe
   - the truncated block flagged, with every other block complete.
 - `rt_s == response_timestamp_s − stimulus_onset_s` to < 1e-9 s, timeouts are blank,
   and the counterbalance row matches the table for participant 999
-  (row 39: J = conflict).
+  (row 3: AUTOMATION1, MANUAL, AUTOMATION2; D = conflict).
+- Eye tracking: `et_mode` is `eyelink` on every row; one tracker-block row per block
+  with `edf_transfer_status = ok` and `edf_bytes` > 0; no blocking tracker call in a
+  response window; the tracker clock runs at 1000 ms per GetSecs second; the
+  validation table (avg / max error per block) is printed; padded AOIs never overlap.
+- `gaze_measures.py` prints `[GAZE] PASS`: every trial found in the ASC files, and
+  the ASC onset matches `et_onset_tracker_ms` within 1 ms + half the clock-pair gap.
 
 ## 6. What to send back
 
@@ -179,6 +197,52 @@ system2(rscript, c("analysis/check_linear_models.R", "data/pilot_check", "--expe
    session, not from a participant.
 3. The console output of step 5, plus your notes on which trials carried
    behaviours a–f.
+4. The `output/results_p999_*_EYETRACKING.csv` and the measured screen width,
+   viewing distance, EyeLink model, mount, sample rate and recorded eye
+   (`BEFORE_DATA_COLLECTION.md`).
+
+## 7. Eye tracker (EyeLink)
+
+**Network.** The Host PC is `100.1.1.1`. Give the Display PC's tracker network
+adapter the static address `100.1.1.2`, subnet mask `255.255.255.0` (no gateway),
+and connect it to the Host PC with the EyeLink Ethernet cable. Check with
+`ping 100.1.1.1`. If the task cannot connect it stops with
+`[EYE TRACKER ERROR] Could not connect to the EyeLink Host PC at 100.1.1.1 ...`
+(another address: `run_atclab(eyelink_ip = "...")`).
+
+**Screen geometry.** Measure the width of the *visible image* (not the bezel) in
+cm, and the eye-to-screen distance with the chin rest in its data-collection
+position. Pass both to `run_atclab(screen_width_cm = , view_distance_cm = )`. They
+set pixels per degree, which sizes the 1° AOI padding; the console prints
+`[GEOMETRY] ... px/deg` at launch and every row records them. The task sends
+`screen_pixel_coords` = the window's pixel size (the `SCALED` surface), so the
+EyeLink and the AOIs share one coordinate space.
+
+**Calibration and validation.** Before the first block the camera-setup screen
+appears on the task display (grey background): Enter shows the camera image on the
+Display PC, C calibrates (9 points, HV9), V validates, Esc returns. Aim for a
+validation of **average error < 0.5° and maximum < 1.0°** (recommended, not enforced:
+the result is logged in `_EYETRACKING.csv` and printed by the validator). Before
+each later block the experimenter screen offers C = recalibrate or Enter = continue;
+a drift check at the centre follows (Esc during the drift check returns to camera
+setup).
+
+**Recording.** Each block is one EDF on the Host PC (8-character name: block letter
++ launch time in base 36, so reruns never overwrite) and is copied at the end of the
+block to `output/results_<participant>_<timestamp>_bNN_<BLOCK>.edf`. Check that each
+`_EYETRACKING.csv` row says `edf_transfer_status = ok` with non-zero `edf_bytes`. If a
+transfer fails, the EDF is still on the Host PC under `edf_host_name`: copy it with
+the Host software or Data Viewer and rename it to `edf_local_path`.
+
+**Conversion and gaze measures.** Convert each EDF with
+`edf2asc -y results_p999_..._b02_MANUAL.edf` (keep the samples: do not pass `-ns`),
+then run `analysis/gaze_measures.py` (step 5).
+
+**Mac pilot without the tracker.** `run_atclab(pilot = TRUE, eyetracker = "simulated",
+allow_no_vsync = TRUE)` runs the whole session with a simulated tracker (no pylink
+needed) and writes a synthetic `.asc` per block; collate with `--include-pilot` and
+validate with `--expect-pilot`. `eyetracker = "dummy"` uses pylink's dummy mode
+(no gaze data, no EDF).
 
 ## macOS notes
 
