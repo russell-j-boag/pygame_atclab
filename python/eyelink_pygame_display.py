@@ -52,7 +52,7 @@ def pylink_key_code(pylink, key: int, unicode_char: str = "") -> Optional[int]:
     return None
 
 
-def make_pygame_display(pylink, screen: pygame.Surface, *, bg_color=(128, 128, 128),
+def make_pygame_display(pylink, screen: pygame.Surface, *, bg_color=(176, 176, 176),
                         fg_color=(30, 30, 30), px_per_deg: float = 30.0,
                         font: Optional[pygame.font.Font] = None,
                         event_source: Optional[Callable[[], List[Any]]] = None,

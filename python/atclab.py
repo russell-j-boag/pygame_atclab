@@ -334,10 +334,12 @@ MIN_SCREEN_TIME_MS = 250
 # screens show the same disc and HUD as the trial screen, so only small elements
 # change between fixation, stimulus and feedback; tests/test_eye_tracking_display.py
 # checks every frame's mean relative luminance is within +/-2% of the trial screen.
+# Light-grey background: dark elements are ~8:1 against it (WCAG contrast ratio),
+# route lines ~3:1, and the screen's mean luminance stays well below white.
 
-BG_COLOR        = (128, 128, 128)   # mid-grey background (pupil mid-range)
-BG_CIRCLE_COLOR = (138, 138, 138)   # radar disc, slightly lighter
-ROUTE_COLOR     = (96, 96, 96)      # route lines, darker than the disc
+BG_COLOR        = (176, 176, 176)   # light-grey background
+BG_CIRCLE_COLOR = (188, 188, 188)   # radar disc, slightly lighter
+ROUTE_COLOR     = (96, 96, 96)      # route lines, lighter than the aircraft
 ELEMENT_COLOR   = (30, 30, 30)      # aircraft, probes, data blocks, leader lines, HUD, labels
 
 AIRCRAFT_COLOR  = ELEMENT_COLOR
@@ -354,6 +356,15 @@ CORRECT_COLOR   = ELEMENT_COLOR
 INCORRECT_COLOR = ELEMENT_COLOR
 TOO_SLOW_COLOR  = ELEMENT_COLOR
 PM_COLOR        = ELEMENT_COLOR
+
+# Buttons, input boxes and slider tracks on the screens between trials (greys only).
+BUTTON_FILL           = ELEMENT_COLOR       # enabled: dark button, light label
+BUTTON_LABEL          = (235, 235, 235)
+BUTTON_DISABLED_FILL  = (160, 160, 160)
+BUTTON_DISABLED_EDGE  = (130, 130, 130)
+BUTTON_DISABLED_LABEL = (115, 115, 115)
+INPUT_INACTIVE_EDGE   = (130, 130, 130)
+SLIDER_TRACK_COLOR    = (136, 136, 136)
 
 # Operator-only overlays (never shown to participants in a real session).
 AOI_DEBUG_COLOR = (255, 0, 255)
@@ -2418,6 +2429,18 @@ def draw_trial_frame_state(
                             drt_flash_on=drt_flash_on)
 
 
+def draw_button(screen, font, rect, label, *, enabled=True, radius=0):
+    """Every button participants click: dark with a light label when enabled, faded when not."""
+    if enabled:
+        pygame.draw.rect(screen, BUTTON_FILL, rect, 0, border_radius=radius)
+        label_col = BUTTON_LABEL
+    else:
+        pygame.draw.rect(screen, BUTTON_DISABLED_FILL, rect, 0, border_radius=radius)
+        pygame.draw.rect(screen, BUTTON_DISABLED_EDGE, rect, max(1, ui(2)), border_radius=radius)
+        label_col = BUTTON_DISABLED_LABEL
+    draw_text(screen, font, label, label_col, rect.center)
+
+
 def draw_instruction_line(screen, font, line, y, default_color=TEXT_COLOR):
     """
     Draw a single instruction line centred horizontally.
@@ -2433,17 +2456,19 @@ def draw_centered_instruction_screen(
     body_font,
     bold_font,
     title,
-    lines
+    lines,
+    bottom=None,
 ):
     """
     Draw a centered instruction screen.
 
     If title == "", the title row is skipped entirely
-    so no vertical space is reserved.
+    so no vertical space is reserved. With `bottom` (e.g. just above a button),
+    the text is centred in the space above it instead of on the whole screen.
     """
 
     cx = SCREEN_WIDTH // 2
-    cy = SCREEN_HEIGHT // 2
+    cy = SCREEN_HEIGHT // 2 if bottom is None else int(bottom) // 2
 
     body_line_h = body_font.get_linesize()
     body_spacing = int(body_line_h * 1.35)
@@ -2459,6 +2484,8 @@ def draw_centered_instruction_screen(
         content_h += title_line_h + ui(30)
 
     y = cy - content_h // 2
+    if bottom is not None:
+        y = max(ui(20), y)
 
     # Draw title only if present
     if has_title:
@@ -2629,7 +2656,7 @@ def run_participant_number_screen(screen, clock, font) -> Dict[str, Any]:
         draw_text(screen, font, prompt, TEXT_COLOR, (cx, prompt_y))
 
         # Input box
-        border_col = TEXT_COLOR if active else (140, 140, 140)
+        border_col = TEXT_COLOR if active else INPUT_INACTIVE_EDGE
         pygame.draw.rect(screen, border_col, input_rect, max(1, ui(2)))
 
         # Render entry + cursor
@@ -2646,17 +2673,7 @@ def run_participant_number_screen(screen, clock, font) -> Dict[str, Any]:
         # Continue button (disabled until valid)
         enabled = entry.isdigit() and len(entry) > 0
 
-        # button fill + border (no new colors defined; keep it simple)
-        if enabled:
-            pygame.draw.rect(screen, (50, 50, 50), btn_rect, 0)
-            pygame.draw.rect(screen, TEXT_COLOR, btn_rect, max(1, ui(3)))
-            label_col = TEXT_COLOR
-        else:
-            pygame.draw.rect(screen, (35, 35, 35), btn_rect, 0)
-            pygame.draw.rect(screen, (110, 110, 110), btn_rect, max(1, ui(2)))
-            label_col = (140, 140, 140)
-
-        draw_text(screen, font, "Continue", label_col, btn_rect.center)
+        draw_button(screen, font, btn_rect, "Continue", enabled=enabled)
 
         pygame.display.flip()
 
@@ -2815,7 +2832,7 @@ def run_likert_question(screen, clock, font, item,
         # Track
         pygame.draw.rect(
             screen,
-            (170, 170, 170),
+            SLIDER_TRACK_COLOR,
             track_rect,
             border_radius=max(1, ui(6))
         )
@@ -2866,16 +2883,7 @@ def run_likert_question(screen, clock, font, item,
         elapsed = pygame.time.get_ticks() - t0
         enabled = slider_moved and elapsed >= min_show_ms
 
-        if enabled:
-            pygame.draw.rect(screen, (50, 50, 50), btn_rect, 0, border_radius=ui(8))
-            pygame.draw.rect(screen, TEXT_COLOR, btn_rect, max(1, ui(3)), border_radius=ui(8))
-            label_col = TEXT_COLOR
-        else:
-            pygame.draw.rect(screen, (35, 35, 35), btn_rect, 0, border_radius=ui(8))
-            pygame.draw.rect(screen, (110, 110, 110), btn_rect, max(1, ui(2)), border_radius=ui(8))
-            label_col = (140, 140, 140)
-
-        draw_text(screen, font, "Continue", label_col, btn_rect.center)
+        draw_button(screen, font, btn_rect, "Continue", enabled=enabled, radius=ui(8))
 
         pygame.display.flip()
 
@@ -3151,7 +3159,7 @@ def run_slider_question(screen, clock, font_title, font_body, item,
         # Track
         pygame.draw.rect(
             screen,
-            (170, 170, 170),
+            SLIDER_TRACK_COLOR,
             track_rect,
             border_radius=max(1, ui(6))
         )
@@ -3212,16 +3220,7 @@ def run_slider_question(screen, clock, font_title, font_body, item,
         elapsed = pygame.time.get_ticks() - t0
         enabled = slider_moved and elapsed >= min_show_ms
 
-        if enabled:
-            pygame.draw.rect(screen, (50, 50, 50), btn_rect, 0, border_radius=ui(8))
-            pygame.draw.rect(screen, TEXT_COLOR, btn_rect, max(1, ui(3)), border_radius=ui(8))
-            label_col = TEXT_COLOR
-        else:
-            pygame.draw.rect(screen, (35, 35, 35), btn_rect, 0, border_radius=ui(8))
-            pygame.draw.rect(screen, (110, 110, 110), btn_rect, max(1, ui(2)), border_radius=ui(8))
-            label_col = (140, 140, 140)
-
-        draw_text(screen, font_body, "Continue", label_col, btn_rect.center)
+        draw_button(screen, font_body, btn_rect, "Continue", enabled=enabled, radius=ui(8))
 
         pygame.display.flip()
 
@@ -4269,15 +4268,7 @@ class ATCLabApp:
         return rect
 
     def _draw_continue_button(self, rect: pygame.Rect, *, enabled: bool, label: str = "Continue"):
-        if enabled:
-            pygame.draw.rect(self.screen, (50, 50, 50), rect, 0, border_radius=ui(8))
-            pygame.draw.rect(self.screen, TEXT_COLOR, rect, max(1, ui(3)), border_radius=ui(8))
-            label_col = TEXT_COLOR
-        else:
-            pygame.draw.rect(self.screen, (35, 35, 35), rect, 0, border_radius=ui(8))
-            pygame.draw.rect(self.screen, (110, 110, 110), rect, max(1, ui(2)), border_radius=ui(8))
-            label_col = (140, 140, 140)
-        draw_text(self.screen, self.font, label, label_col, rect.center)
+        draw_button(self.screen, self.font, rect, label, enabled=enabled, radius=ui(8))
 
     def _show_centered_continue_screen(self, *, title: str, lines: List[str]) -> Dict[str, Any]:
         btn_rect = self._make_continue_button_rect()
@@ -4304,6 +4295,7 @@ class ATCLabApp:
                 bold_font=self.font_bold,
                 title=title,
                 lines=lines,
+                bottom=btn_rect.top - ui(30),
             )
             self._draw_continue_button(
                 btn_rect,

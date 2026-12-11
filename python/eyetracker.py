@@ -682,7 +682,7 @@ class PylinkTracker(BaseTracker):
         self.display = None
         self.last_calibration: Dict[str, Any] = {}
 
-    def open_session(self, screen_size, geometry, *, screen=None, bg_color=(128, 128, 128),
+    def open_session(self, screen_size, geometry, *, screen=None, bg_color=(176, 176, 176),
                      fg_color=(30, 30, 30), font=None, **kw):
         super().open_session(screen_size, geometry)
         pl = self.pylink or import_pylink()

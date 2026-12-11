@@ -45,9 +45,10 @@ measure of effort.
   Every trial row logs the AOIs at onset (`aoi_<name>_{x,y,w,h,vx,vy}`) and the
   number of re-draws (`aoi_rejections`). `--show-aois` outlines them
   (development only).
-- **Pupil-ready palette**: greyscale only, dark grey elements on mid grey; every
-  task frame (fixation, trial in every condition, feedback) is within ±1% of the
-  trial-screen mean luminance (`tests/test_eye_tracking_display.py`, ±2% limit).
+- **Pupil-ready palette**: greyscale only, dark grey elements on light grey (about
+  8:1 contrast; route lines about 3:1); every task frame (fixation, trial in every
+  condition, feedback) is within ±1.1% of the trial-screen mean luminance
+  (`tests/test_eye_tracking_display.py`, ±2% limit).
   EyeLink calibration and drift checks use the same background.
 
 ## Eye tracking (`python/eyetracker.py`)

@@ -23,7 +23,22 @@ random.seed(12345)
 # (atclab.py), so task frames shown here look exactly as in the task and no slide
 # is much brighter or darker than the task screens.
 HUD_TEXT_COLOR = task.TEXT_COLOR
-CALL_OUT_BG = (150, 150, 150)
+
+
+def toward_element(frac):
+    """Grey `frac` of the way from the radar disc to the element colour (negative: lighter than the disc)."""
+    disc, elem = task.BG_CIRCLE_COLOR[0], task.ELEMENT_COLOR[0]
+    v = max(0, min(255, int(round(disc + frac * (elem - disc)))))
+    return (v, v, v)
+
+
+CALL_OUT_BG = toward_element(-0.11)       # callout boxes, slightly lighter than the disc
+# Faded trial display behind the conflict explanations, so the callouts stand out.
+MUTED_AIRCRAFT = toward_element(0.17)
+MUTED_ROUTE = toward_element(0.35)
+MUTED_PROBE_DOT = toward_element(-0.11)
+MUTED_TEXT = toward_element(0.07)
+MUTED_CONNECTOR = toward_element(0.26)
 CALL_OUT_BORDER = task.ELEMENT_COLOR
 AID_WHITE = task.AID_TEXT_COLOR
 GUIDE_COLOR = task.GUIDE_COLOR
@@ -186,7 +201,7 @@ SLIDES = [
         "kind": "conflict_4",
         "title": "WHAT IS A CONFLICT?",
         "body": (
-            "These yellow circles show where the\n"
+            "These dark circles show where the\n"
             "aircraft will be at minimum separation\n\n"
             "In this example, that distance is smaller\n"
             "than 5nm, so these aircraft are in conflict"
@@ -279,18 +294,7 @@ SLIDES = [
 # =========================================================
 
 def draw_nav_button(surface, rect, label, enabled=True):
-    if enabled:
-        pygame.draw.rect(surface, (150, 150, 150), rect, 0, border_radius=task.ui(8))
-        pygame.draw.rect(surface, HUD_TEXT_COLOR, rect, max(1, task.ui(3)), border_radius=task.ui(8))
-        label_col = HUD_TEXT_COLOR
-    else:
-        pygame.draw.rect(surface, (128, 128, 128), rect, 0, border_radius=task.ui(8))
-        pygame.draw.rect(surface, (110, 110, 110), rect, max(1, task.ui(2)), border_radius=task.ui(8))
-        label_col = (100, 100, 100)
-
-    text_surf = font.render(label, True, label_col)
-    text_rect = text_surf.get_rect(center=rect.center)
-    surface.blit(text_surf, text_rect)
+    task.draw_button(surface, font, rect, label, enabled=enabled, radius=task.ui(8))
 
 
 # =========================================================
@@ -694,11 +698,11 @@ def draw_trial_snapshot(surface, trial, *, timer_text="9.8s", trial_text="Trial 
 
 
 def draw_trial_snapshot_muted(surface, trial, *, timer_text="9.8s", trial_text="Trial 1/40",
-                              aircraft_color=(120, 120, 120),
-                              route_color=(100, 100, 100),
-                              probe_dot_color=(150, 150, 150),
-                              text_color=(130, 130, 130),
-                              connector_color=(110, 110, 110)):
+                              aircraft_color=MUTED_AIRCRAFT,
+                              route_color=MUTED_ROUTE,
+                              probe_dot_color=MUTED_PROBE_DOT,
+                              text_color=MUTED_TEXT,
+                              connector_color=MUTED_CONNECTOR):
     surface.fill(task.BG_COLOR)
     surface.set_clip(None)
 
@@ -1181,7 +1185,7 @@ def draw_display_focus(surface, meta, focus):
         draw_callout_multi(
             surface,
             "Info blocks show information \nabout the aircraft, including:\n\nCALLSIGN (e.g., KZB238)\nAIRCRAFT TYPE (e.g., B737)\nFLIGHT LEVEL (e.g., 370>370)\nAIRSPEED (e.g., 588 knots)",
-            (task.ui(780), task.ui(430)),   # below the (enlarged) info blocks
+            (task.ui(780), task.ui(370)),   # below the info blocks, ending above the NEXT button
             [meta["box1_rect"].midright, meta["box2_rect"].midright],
             align="left",
             title="Info block",
@@ -1499,11 +1503,11 @@ def draw_conflict_3_slide(surface, slide):
         CONFLICT_TRIAL,
         timer_text="9.8s",
         trial_text="Trial 1/40",
-        aircraft_color=(120, 120, 120),
-        route_color=(100, 100, 100),
-        probe_dot_color=(150, 150, 150),
-        text_color=(130, 130, 130),
-        connector_color=(110, 110, 110),
+        aircraft_color=MUTED_AIRCRAFT,
+        route_color=MUTED_ROUTE,
+        probe_dot_color=MUTED_PROBE_DOT,
+        text_color=MUTED_TEXT,
+        connector_color=MUTED_CONNECTOR,
     )
 
     cpa_meta = task.compute_cpa(CONFLICT_TRIAL)
@@ -1533,11 +1537,11 @@ def draw_conflict_4_slide(surface, slide):
         CONFLICT_TRIAL,
         timer_text="9.8s",
         trial_text="Trial 1/40",
-        aircraft_color=(120, 120, 120),
-        route_color=(100, 100, 100),
-        probe_dot_color=(150, 150, 150),
-        text_color=(130, 130, 130),
-        connector_color=(110, 110, 110),
+        aircraft_color=MUTED_AIRCRAFT,
+        route_color=MUTED_ROUTE,
+        probe_dot_color=MUTED_PROBE_DOT,
+        text_color=MUTED_TEXT,
+        connector_color=MUTED_CONNECTOR,
     )
 
     cpa_meta = task.compute_cpa(CONFLICT_TRIAL)
@@ -1545,7 +1549,7 @@ def draw_conflict_4_slide(surface, slide):
         surface,
         CONFLICT_TRIAL,
         cpa_meta,
-        ghost_color=GUIDE_COLOR,   # yellow ghost aircraft
+        ghost_color=GUIDE_COLOR,   # dark ghost aircraft at minimum separation
     )
 
     draw_callout_multi(
@@ -1564,11 +1568,11 @@ def draw_conflict_5_slide(surface, slide):
         CONFLICT_TRIAL,
         timer_text="9.8s",
         trial_text="Trial 1/40",
-        aircraft_color=(120, 120, 120),
-        route_color=(100, 100, 100),
-        probe_dot_color=(150, 150, 150),
-        text_color=(130, 130, 130),
-        connector_color=(110, 110, 110),
+        aircraft_color=MUTED_AIRCRAFT,
+        route_color=MUTED_ROUTE,
+        probe_dot_color=MUTED_PROBE_DOT,
+        text_color=MUTED_TEXT,
+        connector_color=MUTED_CONNECTOR,
     )
 
     cpa_meta = task.compute_cpa(CONFLICT_TRIAL)
