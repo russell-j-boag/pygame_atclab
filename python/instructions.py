@@ -411,7 +411,7 @@ def draw_guide_cross_instructions(surface, trial,
     Uses the exact same geometry as the task implementation.
     """
     if tick_len is None:
-        tick_len = task.ui(8)
+        tick_len = 8   # base px, as in the task: atclab.draw_guide_cross applies ui() itself
 
     center_x = int(task.GUIDE_MARGIN + trial.guide_min_sep)
     center_y = task.SCREEN_HEIGHT // 2
