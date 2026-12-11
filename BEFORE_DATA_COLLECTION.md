@@ -30,8 +30,9 @@ gaze region (aid banner, aircraft info boxes, timer) and the minimum spacing bet
 - On an EyeLink 1000, 1000 Hz is available for one eye. Binocular recording at 1000 Hz needs
   the 2000 Hz camera upgrade; without it binocular runs at up to 500 Hz. The remote option
   also runs at up to 500 Hz.
-- Instruction slide 2 says the camera is "below the display". That is right for the desktop
-  mount; change the wording if a station uses the tower mount.
+- Instruction slide 2 (the first of the two EYE TRACKING slides) says the camera is "below the
+  display". That is right for the desktop mount; change the wording if a station uses the tower
+  mount.
 
 ## Two stations
 

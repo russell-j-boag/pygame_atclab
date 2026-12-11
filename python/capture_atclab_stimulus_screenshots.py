@@ -11,7 +11,7 @@ as the task generates them):
 plus the fixation frame and the three feedback frames (CORRECT / INCORRECT /
 TOO SLOW), all in the pupil-ready greyscale palette.
 
-The eye-tracking instruction slide is exported with the other slides by
+The eye-tracking instruction slides are exported with the other slides by
     ATC_EXPORT_INSTRUCTION_SLIDES=1 SDL_VIDEODRIVER=dummy python python/instructions.py
 
 Example:

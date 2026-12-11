@@ -77,7 +77,7 @@ measure of effort.
 
 ```r
 source("0-helpers.R")
-run_instructions()                       # instruction slides (incl. eye-tracking slide)
+run_instructions()                       # instruction slides (incl. eye-tracking slides)
 run_atclab(screen_width_cm = 53, view_distance_cm = 60)   # full session with the EyeLink
 run_atclab(pilot = TRUE, eyetracker = "simulated", allow_no_vsync = TRUE)  # Mac pilot
 run_atclab(block = "AUTOMATION1")        # single block (uses the latest saved calibration)
