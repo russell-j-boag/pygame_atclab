@@ -129,7 +129,7 @@ SLIDES = [
     {"kind": "display_focus", "title": "", "focus": "guide_cross2_arm"},
     {"kind": "display_focus", "title": "", "focus": "guide_cross3"},
     {"kind": "display_focus", "title": "", "focus": "countdown_timer"},
-    {"kind": "display_focus", "title": "", "focus": "masked_aid_banner"},
+    {"kind": "display_focus", "title": "", "focus": "aid_banner"},
     {"kind": "display_focus", "title": "", "focus": "progress_counter"},
     # {"kind": "display_focus", "title": "", "focus": "callsign"},
     # {"kind": "display_focus", "title": "", "focus": "type"},
@@ -512,23 +512,11 @@ def draw_info_box_custom(surface, callsign, speed_label, topleft,
     return rect
 
 
-def draw_masked_aid_banner_custom(surface, y):
-    label_up = str(task.MASKED_AID_BANNER_TEXT)
+# The intro slides (display focus on the banner, automation intro 1 and 2) show this
+# example recommendation in the banner. The task never shows a masked "########" banner.
+EXAMPLE_AID_LABEL = "CONFLICT"
 
-    surf1 = aid_label_font.render("AID JUDGES:", True, HUD_TEXT_COLOR)
-    rect1 = surf1.get_rect(midtop=(task.SCREEN_WIDTH // 2, int(y)))
-    surface.blit(surf1, rect1)
 
-    surf2 = aid_font.render(label_up, True, HUD_TEXT_COLOR)
-    rect2 = surf2.get_rect(midtop=(task.SCREEN_WIDTH // 2, rect1.bottom + task.ui(4)))
-    surface.blit(surf2, rect2)
-
-    return {
-        "label_rect": rect1,
-        "value_rect": rect2,
-    }
-    
-    
 def draw_aid_banner_custom(surface, label, y, confidence_state=None):
     """
     Aid banner as in the task. confidence_state (see task.confidence_display_state)
@@ -609,7 +597,7 @@ def draw_blank_radar_instructions(surface, trial, cx, cy, border_color=None):
         )
 
 def draw_trial_snapshot(surface, trial, *, timer_text="9.8s", trial_text="Trial 1/40",
-                        show_aid_banner=True, masked_banner=False, confidence_state=None):
+                        show_aid_banner=True, example_banner=False, confidence_state=None):
     surface.fill(task.BG_COLOR)
     surface.set_clip(None)
 
@@ -716,11 +704,8 @@ def draw_trial_snapshot(surface, trial, *, timer_text="9.8s", trial_text="Trial 
 
     aid_meta = None
 
-    if masked_banner:
-        aid_meta = draw_masked_aid_banner_custom(
-            surface,
-            task.ui(task.MASKED_AID_BANNER_Y),
-        )
+    if example_banner:
+        aid_meta = draw_aid_banner_custom(surface, EXAMPLE_AID_LABEL, task.ui(20))
     elif show_aid_banner and trial.automation is not None:
         aid_meta = draw_aid_banner_custom(
             surface, str(trial.automation), task.ui(20), confidence_state=confidence_state
@@ -1180,7 +1165,7 @@ def draw_display_focus(surface, meta, focus):
             align="left",
             title="Guide cross",
         )
-    elif focus == "masked_aid_banner":
+    elif focus == "aid_banner":
         if meta.get("aid_meta") and meta["aid_meta"].get("value_rect"):
             draw_callout(
                 surface,
@@ -1474,7 +1459,7 @@ def draw_text_slide(surface, slide):
 def draw_display_focus_slide(surface, slide):
     focus = slide["focus"]
 
-    show_masked_banner = (focus == "masked_aid_banner")
+    show_example_banner = (focus == "aid_banner")
 
     meta = draw_trial_snapshot(
         surface,
@@ -1482,7 +1467,7 @@ def draw_display_focus_slide(surface, slide):
         timer_text="9.8s",
         trial_text="Trial 1/40",
         show_aid_banner=False,
-        masked_banner=show_masked_banner,
+        example_banner=show_example_banner,
     )
     if not slide.get("hide_title", False):
         draw_title(surface, slide["title"])
@@ -1508,7 +1493,7 @@ def draw_conflict_1_slide(surface, slide):
         timer_text="9.8s",
         trial_text="Trial 1/40",
         show_aid_banner=False,
-        masked_banner=False,
+        example_banner=False,
     )
 
     conflict_meta = draw_conflict_overlay_from_points(
@@ -1535,7 +1520,7 @@ def draw_conflict_2_slide(surface, slide):
         timer_text="9.8s",
         trial_text="Trial 1/40",
         show_aid_banner=False,
-        masked_banner=False,
+        example_banner=False,
     )
 
     conflict_meta = draw_conflict_overlay_from_points(
@@ -1656,7 +1641,7 @@ def draw_automation_intro_1_slide(surface, slide):
         timer_text="9.8s",
         trial_text="Trial 1/40",
         show_aid_banner=False,
-        masked_banner=True,
+        example_banner=True,
     )
 
     target = meta["aid_meta"]["value_rect"].midbottom
@@ -1678,7 +1663,7 @@ def draw_automation_intro_2_slide(surface, slide):
         timer_text="9.8s",
         trial_text="Trial 1/40",
         show_aid_banner=False,
-        masked_banner=True,
+        example_banner=True,
     )
 
     target = meta["aid_meta"]["value_rect"].midbottom
@@ -1702,7 +1687,7 @@ def draw_automation_example_slide(surface, slide):
         timer_text="9.8s",
         trial_text="Trial 1/40",
         show_aid_banner=True,
-        masked_banner=False,
+        example_banner=False,
     )
 
     side = "right" if slide["automation_label"] == "NON-CONF" else "left"
@@ -1726,7 +1711,7 @@ def draw_confidence_example_slide(surface, slide):
         timer_text="9.8s",
         trial_text="Trial 1/40",
         show_aid_banner=True,
-        masked_banner=False,
+        example_banner=False,
         confidence_state=state,
     )
 
