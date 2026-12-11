@@ -33,6 +33,14 @@ accurate aid gives a recommendation, plus a confidence display in some blocks.
   the mean and spread differ. Block means are exact to within ±0.5 and r lies in
   [.88, .92] (rejection sampling). The bar fills from 50% (empty) to 100% (full),
   with the number to the right.
+- **Aid banner kept clear** (`build_atc_trial`): the trial geometry (OOP,
+  speeds, TTMS, bearing) is re-drawn until neither aircraft (symbol, leader line
+  and info block, plus a margin) overlaps the aid banner region (AID JUDGES:,
+  the widest label and the confidence row) at any time in the response window.
+  DOMS, conflict status, aid correctness and confidence are drawn first and
+  kept, so the schedules and the staircase are unchanged. The region is the same
+  in every block, calibration included. At 1920 × 1080 about 3 in 10 trials need
+  a re-draw; the console logs the count per block (it is not a CSV column).
 - Instructions describe the confidence display neutrally. Participants are not
   told that confidence may be miscalibrated.
 - Post-block questions: accuracy sliders after every block (aid and self after

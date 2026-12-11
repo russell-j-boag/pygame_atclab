@@ -111,7 +111,7 @@ SLIDES = [
             "On each trial you will see two aircraft moving on converging flight paths toward a central crossing point. "
             "You’ll be shown a similar number of conflict and non-conflict pairs. "
             "You must judge whether you think each pair will conflict or not at any point during their flights.\n\n"
-            "The following screens will help you get familiar with the task"
+            "The following screens will help you get familiar with the task."
         ),
     },
     {
@@ -193,7 +193,8 @@ SLIDES = [
         "hide_title": True,
         "body": (
             "After the first block of trials, you will be\n"
-            "assisted by an Automated Decision Aid"
+            "assisted by an Automated Decision Aid,\n"
+            "whose recommendation will appear here"
         ),
     },
     {
@@ -202,7 +203,7 @@ SLIDES = [
         "hide_title": True,
         "body": (
             "The automation will recommend a classification\n"
-            "(either conflict or non-conflict)\n"
+            "(either CONFLICT or NON-CONF)\n"
             "for each aircraft pair"
         ),
     },
@@ -299,7 +300,7 @@ SLIDES = [
             "You will have up to 10 seconds to respond per trial. "
             "Incorrect responses and responses not made before the deadline will reduce your performance score, so try "
             "to respond as quickly and accurately as possible.\n\n"
-            "You may take short breaks at any time between trials\n\n"
+            "You may take short breaks at any time between trials.\n\n"
         ),
     },
     {
@@ -1183,7 +1184,7 @@ def draw_display_focus(surface, meta, focus):
         if meta.get("aid_meta") and meta["aid_meta"].get("value_rect"):
             draw_callout(
                 surface,
-                "After the first block, the aid's\nrecommendation appears here",
+                "After the first block, the aid's\nrecommendation will appear here",
                 (task.ui(80), task.ui(90)),
                 meta["aid_meta"]["value_rect"].midbottom,
                 align="left",
@@ -1242,7 +1243,7 @@ def draw_display_focus(surface, meta, focus):
         draw_callout_multi(
             surface,
             "Info blocks show information \nabout the aircraft, including:\n\nCALLSIGN (e.g., KZB238)\nAIRCRAFT TYPE (e.g., B737)\nFLIGHT LEVEL (e.g., 370>370)\nAIRSPEED (e.g., 588 knots)",
-            (task.ui(700), task.ui(200)),
+            (task.ui(760), task.ui(150)),
             [meta["box1_rect"].midright, meta["box2_rect"].midright],
             align="left",
             title="Info block",
@@ -1733,8 +1734,9 @@ def draw_confidence_example_slide(surface, slide):
     target_rect = aid_meta.get("confidence_rect") or aid_meta.get("value_rect")
     if target_rect is None:
         return
-    # Left-side boxes sit below the guide cross so they never cover the aircraft.
-    box_topleft = (task.ui(760), task.ui(150)) if slide.get("side") == "right" else (task.ui(60), task.ui(470))
+    # Left-side boxes sit below the aircraft, right of the guide cross, so the
+    # arrow to the bar passes between the two info blocks.
+    box_topleft = (task.ui(760), task.ui(150)) if slide.get("side") == "right" else (task.ui(500), task.ui(300))
     draw_callout(
         surface,
         slide["body"],

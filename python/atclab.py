@@ -305,6 +305,13 @@ CONF_BAR_FILL_COLOR = (190, 190, 190)
 CONF_BAR_TRACK_COLOR = (45, 45, 45)
 CONF_BAR_MASKED_TEXT = "##%"
 
+# Aid banner position, and the clearance every trial's aircraft keep from it
+# (see aid_banner_clear_rect / trial_clears_banner)
+AID_BANNER_Y_BASE = 20              # top of 'AID JUDGES:' (base px; ui()'d at draw time)
+INFO_BOX_OFFSET_BASE = 80           # symbol-to-info-block offset (base px; ui()'d; block is up-right)
+BANNER_CLEAR_PAD_BASE = 10          # margin around each aircraft (base px; ui()'d)
+BANNER_CLEAR_MAX_ATTEMPTS = 5000    # geometry re-draws per trial before giving up
+
 # ---------------- Masked aid banner (for MANUAL blocks) ------------------
 
 MASKED_AID_BANNER_ON   = False
@@ -629,6 +636,9 @@ class TrialSpec:
     # SD used on that trial
     doms_sd: Optional[float] = None
     stair_update_idx: Optional[int] = None
+    # Geometry re-draws needed to keep both aircraft clear of the aid banner
+    # (build_atc_trial; console log only, not a CSV column)
+    banner_redraws: Optional[int] = None
 
 
 # ---------------- Results schema (fixed columns across all CSVs) ---------
@@ -1513,6 +1523,8 @@ def build_atc_trial(
     aid_correct: Optional[bool] = None,
     aid_confidence: Optional[int] = None,
     confidence_condition: Optional[str] = None,
+    banner_layout: Optional["BannerClearLayout"] = None,
+    enforce_banner_clearance: bool = True,
 ) -> TrialSpec:
     """
     Sample ONE trial on demand, using the same math as the R generator.
@@ -1521,6 +1533,15 @@ def build_atc_trial(
     is_conflict_target / aid_correct are given (see build_block_schedule());
     otherwise they fall back to 50:50 and P(aid correct)=AUTOMATION_ACC draws.
     OOP is a 50:50 random draw per trial.
+
+    Banner clearance: with a layout (banner_layout or the module
+    BANNER_CLEAR_LAYOUT set by ATCLabApp), the trial geometry (OOP, speeds,
+    TTMS, bearing) is re-drawn until neither aircraft (symbol, leader line and
+    info block, plus a margin) overlaps the aid banner region at any time in
+    [0, deadline]. The region is the same in every block. DOMS, conflict
+    status, the aid label and its confidence are drawn first and kept, so their
+    distributions (and the staircase) are unchanged; the number of re-draws is
+    kept on the trial (banner_redraws) and summed per block in the console log.
     """
     y_dim = x_dim * aspect_ratio
     cx = 0.5 * x_dim
@@ -1600,6 +1621,125 @@ def build_atc_trial(
         true_lbl = "CONFLICT" if is_conflict else "NON-CONF"
         auto_fail = (str(automation).upper() != true_lbl)
 
+    # Geometry (OOP, speeds, TTMS, bearing): first draw, in the original random
+    # order; re-drawn below until both aircraft stay clear of the aid banner.
+    geom = _sample_trial_geometry(
+        x_dim=x_dim, y_dim=y_dim, cx=cx, cy=cy, doms=doms, angle_deg=angle_deg,
+        speed_range=speed_range, ttms_range=ttms_range,
+    )
+
+    # Callsigns per trial with constraints for PM targets:
+    # - If PM trial: exactly one callsign must be ABA-style (L1==L3), other must be non-PM (all distinct letters).
+    # - If non-PM trial: both callsigns must be non-PM (all distinct letters).
+    # (Drawn once: geometry re-draws keep them, so they never use up callsigns.)
+    pm_aircraft = random.choice([1, 2]) if is_PM else None
+
+    def draw_cs(required_pm: bool) -> str:
+        # If user provides a pool, we can't guarantee letter-structure constraints.
+        # So only enforce constraints when callsigns is None.
+        if callsigns:
+            return sample_callsign(callsigns)
+
+        for _ in range(20000):
+            cs = sample_callsign_constrained(required_pm)
+            if not enforce_unique_callsigns or used_callsigns is None:
+                return cs
+            if cs not in used_callsigns:
+                used_callsigns.add(cs)
+                return cs
+        # fallback
+        return sample_callsign_constrained(required_pm)
+
+    if is_PM:
+        # One PM-pattern callsign, one non-PM callsign
+        if pm_aircraft == 1:
+            c1 = draw_cs(required_pm=True)
+            c2 = draw_cs(required_pm=False)
+        else:
+            c1 = draw_cs(required_pm=False)
+            c2 = draw_cs(required_pm=True)
+    else:
+        c1 = draw_cs(required_pm=False)
+        c2 = draw_cs(required_pm=False)
+
+    # ensure within-trial different callsigns
+    if enforce_unique_callsigns and used_callsigns is not None:
+        # already handled by used_callsigns (across-block), but still protect within-trial
+        tries = 0
+        while c2 == c1 and tries < 5000:
+            # redraw c2 with the same required type
+            if is_PM and pm_aircraft == 2:
+                c2 = draw_cs(required_pm=True)
+            else:
+                c2 = draw_cs(required_pm=False)
+            tries += 1
+    else:
+        while c2 == c1:
+            if is_PM and pm_aircraft == 2:
+                c2 = draw_cs(required_pm=True)
+            else:
+                c2 = draw_cs(required_pm=False)
+
+    # Separations
+    min_sep = doms * GEOM_SCALE
+    guide_min_sep = DOMS_THRESHOLD_NM * GEOM_SCALE
+
+    layout = banner_layout if banner_layout is not None else BANNER_CLEAR_LAYOUT
+    redraws = 0
+    while True:
+        spec = TrialSpec(
+            **geom,
+
+            ac1_fl=float(flight_level),
+            ac2_fl=float(flight_level),
+
+            callsign1=c1,
+            callsign2=c2,
+
+            conflict_status=conflict_status,
+            is_conflict=is_conflict,
+            min_sep=min_sep,
+            guide_min_sep=guide_min_sep,
+            deadline=float(default_deadline),
+
+            doms_nm=float(doms),
+            angle=float(angle_deg),
+
+            is_PM=bool(is_PM),
+            pm_prop=float(pm_prop) if pm_prop > 0 else None,
+
+            automation=automation,
+            auto_delay=auto_delay,
+            auto_fail_prop=auto_fail_prop,
+            auto_fail=auto_fail,
+            aid_confidence=(int(aid_confidence) if (AUTOMATION_ON and aid_confidence is not None) else None),
+            confidence_condition=(confidence_condition if AUTOMATION_ON else None),
+
+            stair_gap_nm=stair_gap_nm,
+            stair_step_nm=stair_step_nm,
+            doms_mu_low=mu_low,
+            doms_mu_high=mu_high,
+            doms_sd_low=sd_low,
+            doms_sd_high=sd_high,
+            doms_sd=sd_used,
+            stair_update_idx=stair_update_idx,
+
+            banner_redraws=(None if layout is None else redraws),
+        )
+        if layout is None or not enforce_banner_clearance or trial_clears_banner(spec, layout):
+            return spec
+        redraws += 1
+        if redraws >= int(BANNER_CLEAR_MAX_ATTEMPTS):
+            raise RuntimeError(f"No trial geometry clear of the aid banner in {BANNER_CLEAR_MAX_ATTEMPTS} attempts "
+                               f"(screen {SCREEN_WIDTH}x{SCREEN_HEIGHT}, margin {layout.pad_px:.1f} px).")
+        geom = _sample_trial_geometry(
+            x_dim=x_dim, y_dim=y_dim, cx=cx, cy=cy, doms=doms, angle_deg=angle_deg,
+            speed_range=speed_range, ttms_range=ttms_range,
+        )
+
+
+def _sample_trial_geometry(*, x_dim, y_dim, cx, cy, doms, angle_deg, speed_range, ttms_range) -> Dict[str, Any]:
+    """OOP, speeds, TTMS and bearing for a fixed DOMS (Lindsay ATC math); positions in px."""
     # 50:50 draw for OOP (instead of alternating 1,2,...)
     OOP = 1 if (random.random() < 0.5) else 2
 
@@ -1702,126 +1842,14 @@ def build_atc_trial(
         vel2_x = -vel2_x
         vel2_y = -vel2_y
 
-
-    # Callsigns per trial with constraints for PM targets:
-    # - If PM trial: exactly one callsign must be ABA-style (L1==L3), other must be non-PM (all distinct letters).
-    # - If non-PM trial: both callsigns must be non-PM (all distinct letters).
-    pm_aircraft = random.choice([1, 2]) if is_PM else None
-
-    def draw_cs(required_pm: bool) -> str:
-        # If user provides a pool, we can't guarantee letter-structure constraints.
-        # So only enforce constraints when callsigns is None.
-        if callsigns:
-            return sample_callsign(callsigns)
-
-        for _ in range(20000):
-            cs = sample_callsign_constrained(required_pm)
-            if not enforce_unique_callsigns or used_callsigns is None:
-                return cs
-            if cs not in used_callsigns:
-                used_callsigns.add(cs)
-                return cs
-        # fallback
-        return sample_callsign_constrained(required_pm)
-
-    if is_PM:
-        # One PM-pattern callsign, one non-PM callsign
-        if pm_aircraft == 1:
-            c1 = draw_cs(required_pm=True)
-            c2 = draw_cs(required_pm=False)
-        else:
-            c1 = draw_cs(required_pm=False)
-            c2 = draw_cs(required_pm=True)
-    else:
-        c1 = draw_cs(required_pm=False)
-        c2 = draw_cs(required_pm=False)
-
-    # ensure within-trial different callsigns
-    if enforce_unique_callsigns and used_callsigns is not None:
-        # already handled by used_callsigns (across-block), but still protect within-trial
-        tries = 0
-        while c2 == c1 and tries < 5000:
-            # redraw c2 with the same required type
-            if is_PM and pm_aircraft == 2:
-                c2 = draw_cs(required_pm=True)
-            else:
-                c2 = draw_cs(required_pm=False)
-            tries += 1
-    else:
-        while c2 == c1:
-            if is_PM and pm_aircraft == 2:
-                c2 = draw_cs(required_pm=True)
-            else:
-                c2 = draw_cs(required_pm=False)
-
-    # Separations
-    min_sep = doms * GEOM_SCALE
-    guide_min_sep = DOMS_THRESHOLD_NM * GEOM_SCALE
-
-    return TrialSpec(
-        pos1_start_x=pos1_start_x,
-        pos1_start_y=pos1_start_y,
-        vel1_x=vel1_x,
-        vel1_y=vel1_y,
-
-        pos2_start_x=pos2_start_x,
-        pos2_start_y=pos2_start_y,
-        vel2_x=vel2_x,
-        vel2_y=vel2_y,
-
-        route1_start_x=x1start,
-        route1_start_y=y1start,
-        route1_end_x=x1end,
-        route1_end_y=y1end,
-
-        route2_start_x=x2start,
-        route2_start_y=y2start,
-        route2_end_x=x2end,
-        route2_end_y=y2end,
-
-        ac1_speed=float(ac1_speed),
-        ac2_speed=float(ac2_speed),
-        ac1_fl=float(flight_level),
-        ac2_fl=float(flight_level),
-
-        OOP=int(OOP),
-        TCOP1=float(TCOP1),
-        TCOP2=float(TCOP2),
-        
-        callsign1=c1,
-        callsign2=c2,
-        
-        conflict_status=conflict_status,
-        is_conflict=is_conflict,
-        min_sep=min_sep,
-        guide_min_sep=guide_min_sep,
-        deadline=float(default_deadline),
-        
-        doms_nm=float(doms),
-        ttms=float(ttms),
-        angle=float(angle_deg),
-        theta1=float(theta1),
-        theta2=float(theta2),
-
-        is_PM=bool(is_PM),
-        pm_prop=float(pm_prop) if pm_prop > 0 else None,
-        
-        automation=automation,
-        auto_delay=auto_delay,
-        auto_fail_prop=auto_fail_prop,
-        auto_fail=auto_fail,
-        aid_confidence=(int(aid_confidence) if (AUTOMATION_ON and aid_confidence is not None) else None),
-        confidence_condition=(confidence_condition if AUTOMATION_ON else None),
-
-        stair_gap_nm=stair_gap_nm,
-        stair_step_nm=stair_step_nm,
-        doms_mu_low=mu_low,
-        doms_mu_high=mu_high,
-        doms_sd_low=sd_low,
-        doms_sd_high=sd_high,
-        doms_sd=sd_used,
-        stair_update_idx=stair_update_idx,
-
+    return dict(
+        pos1_start_x=pos1_start_x, pos1_start_y=pos1_start_y, vel1_x=vel1_x, vel1_y=vel1_y,
+        pos2_start_x=pos2_start_x, pos2_start_y=pos2_start_y, vel2_x=vel2_x, vel2_y=vel2_y,
+        route1_start_x=x1start, route1_start_y=y1start, route1_end_x=x1end, route1_end_y=y1end,
+        route2_start_x=x2start, route2_start_y=y2start, route2_end_x=x2end, route2_end_y=y2end,
+        ac1_speed=float(ac1_speed), ac2_speed=float(ac2_speed),
+        OOP=int(OOP), TCOP1=float(TCOP1), TCOP2=float(TCOP2), ttms=float(ttms),
+        theta1=float(theta1), theta2=float(theta2),
     )
 
 
@@ -2217,6 +2245,26 @@ def confidence_display_state(trial: Optional["TrialSpec"] = None,
     return {"draw": True, "masked": False, "confidence": int(conf)}
 
 
+def confidence_bar_layout(font, *, center_x: int, top: int, value_text: str, scale=None):
+    """(label_rect, bar_rect, value_rect) of one confidence row, as draw_confidence_bar places them."""
+    if scale is None:
+        scale = ui
+    bar_w = max(40, scale(CONF_BAR_WIDTH_BASE))
+    bar_h = max(6, scale(CONF_BAR_HEIGHT_BASE))
+    gap = max(4, scale(CONF_BAR_LABEL_GAP_BASE))
+
+    row_h = max(bar_h, font.get_linesize())
+    row_cy = int(top + row_h / 2)
+
+    bar_rect = pygame.Rect(0, 0, bar_w, bar_h)
+    bar_rect.center = (int(center_x), row_cy)
+    label_rect = pygame.Rect((0, 0), font.size("CONFIDENCE"))
+    label_rect.midright = (bar_rect.left - gap, row_cy)
+    value_rect = pygame.Rect((0, 0), font.size(value_text))
+    value_rect.midleft = (bar_rect.right + gap, row_cy)
+    return label_rect, bar_rect, value_rect
+
+
 def draw_confidence_bar(screen, font, *, center_x: int, top: int,
                         confidence: Optional[float] = None, masked: bool = False,
                         scale=None, fg=TEXT_COLOR) -> pygame.Rect:
@@ -2227,19 +2275,7 @@ def draw_confidence_bar(screen, font, *, center_x: int, top: int,
     """
     if scale is None:
         scale = ui
-    bar_w = max(40, scale(CONF_BAR_WIDTH_BASE))
-    bar_h = max(6, scale(CONF_BAR_HEIGHT_BASE))
-    gap = max(4, scale(CONF_BAR_LABEL_GAP_BASE))
     outline_w = max(1, scale(2))
-
-    row_h = max(bar_h, font.get_linesize())
-    row_cy = int(top + row_h / 2)
-
-    bar_rect = pygame.Rect(0, 0, bar_w, bar_h)
-    bar_rect.center = (int(center_x), row_cy)
-
-    label_surf = font.render("CONFIDENCE", True, fg)
-    label_rect = label_surf.get_rect(midright=(bar_rect.left - gap, row_cy))
 
     if masked or confidence is None:
         value_text = CONF_BAR_MASKED_TEXT
@@ -2248,8 +2284,12 @@ def draw_confidence_bar(screen, font, *, center_x: int, top: int,
         value = float(clamp(float(confidence), 50.0, 100.0))
         value_text = f"{int(round(float(confidence)))}%"
         frac = (value - 50.0) / 50.0
+
+    label_rect, bar_rect, value_rect = confidence_bar_layout(
+        font, center_x=center_x, top=top, value_text=value_text, scale=scale)
+    bar_w, bar_h = bar_rect.size
+    label_surf = font.render("CONFIDENCE", True, fg)
     value_surf = font.render(value_text, True, fg)
-    value_rect = value_surf.get_rect(midleft=(bar_rect.right + gap, row_cy))
 
     # Solid track so route lines never show through the empty part of the bar.
     pygame.draw.rect(screen, CONF_BAR_TRACK_COLOR, bar_rect)
@@ -2261,6 +2301,15 @@ def draw_confidence_bar(screen, font, *, center_x: int, top: int,
     screen.blit(value_surf, value_rect)
 
     return label_rect.union(bar_rect).union(value_rect)
+
+
+def aid_banner_rects(small_font, big_font, label: str, y: int):
+    """Rects of 'AID JUDGES:' and the aid label, as draw_aid_banner_top_center places them."""
+    rect1 = pygame.Rect((0, 0), small_font.size("AID JUDGES:"))
+    rect1.midtop = (SCREEN_WIDTH // 2, int(y))
+    rect2 = pygame.Rect((0, 0), big_font.size(str(label)))
+    rect2.midtop = (SCREEN_WIDTH // 2, rect1.bottom + 2)
+    return rect1, rect2
 
 
 def draw_aid_banner_top_center(screen,
@@ -2278,10 +2327,11 @@ def draw_aid_banner_top_center(screen,
     Returns the bottom y of the last drawn element.
     """
 
+    rect1, rect2 = aid_banner_rects(small_font, big_font, label, y)
+
     # ----- Line 1: small text -----
     line1 = "AID JUDGES:"
     surf1 = small_font.render(line1, True, fg)
-    rect1 = surf1.get_rect(midtop=(SCREEN_WIDTH // 2, y))
     screen.blit(surf1, rect1)
 
     # ----- Line 2: larger coloured label -----
@@ -2294,9 +2344,6 @@ def draw_aid_banner_top_center(screen,
         label_color = INCORRECT_COLOR
 
     surf2 = big_font.render(label, True, label_color)
-    rect2 = surf2.get_rect(
-        midtop=(SCREEN_WIDTH // 2, rect1.bottom + 2)
-    )
     screen.blit(surf2, rect2)
 
     bottom = rect2.bottom
@@ -2315,6 +2362,109 @@ def draw_aid_banner_top_center(screen,
         bottom = row.bottom
 
     return bottom
+
+
+# ---------------- Banner clearance -------------------------------------------
+
+@dataclass
+class BannerClearLayout:
+    """Fonts and margin for the banner-clearance check (set by ATCLabApp; see configure_banner_clearance)."""
+    info_font: Any
+    aid_label_font: Any
+    aid_font: Any
+    pad_px: float
+
+
+BANNER_CLEAR_LAYOUT: Optional[BannerClearLayout] = None
+
+
+def configure_banner_clearance(info_font, aid_label_font, aid_font) -> BannerClearLayout:
+    """Set the module banner-clearance layout from the task fonts and the current screen scale."""
+    global BANNER_CLEAR_LAYOUT
+    BANNER_CLEAR_LAYOUT = BannerClearLayout(info_font, aid_label_font, aid_font,
+                                            float(ui(BANNER_CLEAR_PAD_BASE)))
+    return BANNER_CLEAR_LAYOUT
+
+
+def aid_banner_clear_rect(layout: BannerClearLayout) -> pygame.Rect:
+    """
+    Banner region the aircraft keep clear of: 'AID JUDGES:', the widest aid
+    label and the confidence row (at its widest value), at their drawn
+    positions. It is the same in every block, including blocks that show no
+    banner or no confidence row, so the geometry distribution does not differ
+    between blocks.
+    """
+    rects = []
+    for label in ("CONFLICT", "NON-CONF"):
+        r1, r2 = aid_banner_rects(layout.aid_label_font, layout.aid_font, label, ui(AID_BANNER_Y_BASE))
+        rects += [r1, r2]
+        for value_text in (CONF_BAR_MASKED_TEXT, "100%"):
+            rects += confidence_bar_layout(layout.aid_label_font, center_x=SCREEN_WIDTH // 2,
+                                           top=r2.bottom + ui(CONF_BAR_GAP_BASE), value_text=value_text)
+    return rects[0].unionall(rects[1:])
+
+
+def info_box_size(font, callsign: str, speed_text: str, auto_text: Optional[str] = None,
+                  padding: int = 4, gap: int = 2) -> tuple:
+    """(w, h) of the rect draw_info_box draws for these lines."""
+    texts = [callsign, "B737", speed_text] + ([auto_text] if auto_text is not None else [])
+    sizes = [font.size(str(t)) for t in texts]
+    w = max(sz[0] for sz in sizes)
+    h = sum(sz[1] for sz in sizes) + 3 * gap
+    return (int(w + 2 * padding), int(h + 2 * padding))
+
+
+def aircraft_clear_rect(x: float, y: float, box_size) -> tuple:
+    """Aircraft symbol + leader line + info block (up-right of the symbol) at (x, y): (x, y, w, h)."""
+    r = float(CIRCLE_RADIUS)
+    diag = ui(INFO_BOX_OFFSET_BASE) / math.sqrt(2.0)
+    bw, bh = box_size
+    x0, y0 = x - r, min(y - r, y - diag)
+    x1, y1 = max(x + r, x + diag + bw), max(y + r, y - diag + bh)
+    return (x0, y0, x1 - x0, y1 - y0)       # the leader line lies between symbol and block
+
+
+def _axis_overlap_interval(d0: float, dv: float, lo: float, hi: float):
+    """Times t with lo < d0 + dv*t < hi (open interval), as (t_lo, t_hi) or None."""
+    if dv == 0.0:
+        return (-math.inf, math.inf) if lo < d0 < hi else None
+    a, b = (lo - d0) / dv, (hi - d0) / dv
+    return (min(a, b), max(a, b))
+
+
+def moving_rects_overlap(a, b, t0: float, t1: float) -> bool:
+    """Do two linearly moving rects (x, y, w, h, vx, vy) overlap at any t in [t0, t1]?"""
+    ax, ay, aw, ah, avx, avy = a
+    bx, by, bw, bh, bvx, bvy = b
+    ix = _axis_overlap_interval(bx - ax, bvx - avx, -bw, aw)
+    iy = _axis_overlap_interval(by - ay, bvy - avy, -bh, ah)
+    if ix is None or iy is None:
+        return False
+    lo = max(ix[0], iy[0], t0)
+    hi = min(ix[1], iy[1], t1)
+    return lo < hi or (lo == hi and ix[0] < lo < ix[1] and iy[0] < lo < iy[1])
+
+
+def trial_clears_banner(trial: "TrialSpec", layout: Optional[BannerClearLayout] = None) -> bool:
+    """Neither aircraft (plus the layout margin) overlaps the banner region at any t in [0, deadline]."""
+    layout = BANNER_CLEAR_LAYOUT if layout is None else layout
+    if layout is None:
+        return True
+    pad = float(layout.pad_px)
+    banner = aid_banner_clear_rect(layout)
+    b = (float(banner.x), float(banner.y), float(banner.w), float(banner.h), 0.0, 0.0)
+    auto_text = str(trial.automation) if (AUTOMATION_IN_INFOBOX and trial.automation is not None) else None
+    for x, y, vx, vy, cs, fl, sp in (
+        (trial.pos1_start_x, trial.pos1_start_y, trial.vel1_x, trial.vel1_y, trial.callsign1, trial.ac1_fl, trial.ac1_speed),
+        (trial.pos2_start_x, trial.pos2_start_y, trial.vel2_x, trial.vel2_y, trial.callsign2, trial.ac2_fl, trial.ac2_speed),
+    ):
+        speed_text = f"{int(fl)}>{int(fl)} {float(sp):.0f}"
+        size = info_box_size(layout.info_font, cs, speed_text, auto_text)
+        rx, ry, rw, rh = aircraft_clear_rect(float(x), float(y), size)
+        a = (rx - pad, ry - pad, rw + 2 * pad, rh + 2 * pad, float(vx), float(vy))
+        if moving_rects_overlap(a, b, 0.0, float(trial.deadline)):
+            return False
+    return True
 
 
 def draw_blank_radar(screen, trial: TrialSpec, cx: float, cy: float, border_color=None):
@@ -2530,7 +2680,7 @@ def draw_trial_frame_state(
     pygame.draw.circle(screen, (255, 255, 255), (int(f1_x), int(f1_y)), tip_radius, 0)
     pygame.draw.circle(screen, (255, 255, 255), (int(f2_x), int(f2_y)), tip_radius, 0)
 
-    box_offset = ui(80)
+    box_offset = ui(INFO_BOX_OFFSET_BASE)
     diag = box_offset / math.sqrt(2.0)
 
     box1_tl = (x1 + diag, y1 - diag)
@@ -2605,7 +2755,7 @@ def draw_trial_frame_state(
             small_font=aid_label_font,
             big_font=aid_font,
             label=str(trial.automation),
-            y=ui(20),
+            y=ui(AID_BANNER_Y_BASE),
             confidence_state=confidence_display_state(trial, confidence_condition),
         )
     elif show_masked_banner:
@@ -2660,17 +2810,19 @@ def draw_centered_instruction_screen(
     body_font,
     bold_font,
     title,
-    lines
+    lines,
+    bottom=None,
 ):
     """
     Draw a centered instruction screen.
 
     If title == "", the title row is skipped entirely
-    so no vertical space is reserved.
+    so no vertical space is reserved. With `bottom` (e.g. just above a button),
+    the text is centred in the space above it instead of on the whole screen.
     """
 
     cx = SCREEN_WIDTH // 2
-    cy = SCREEN_HEIGHT // 2
+    cy = SCREEN_HEIGHT // 2 if bottom is None else int(bottom) // 2
 
     body_line_h = body_font.get_linesize()
     body_spacing = int(body_line_h * 1.35)
@@ -2686,6 +2838,8 @@ def draw_centered_instruction_screen(
         content_h += title_line_h + ui(30)
 
     y = cy - content_h // 2
+    if bottom is not None:
+        y = max(ui(20), y)
 
     # Draw title only if present
     if has_title:
@@ -3115,7 +3269,7 @@ def run_questionnaire_intro_screen(screen, clock, font, title_font):
         "The following questionnaire relates to your trust in the Automated Decision Aid. "
         "For each item, the scale ranges from strongly disagree to strongly agree. "
         "Please indicate how much you agree or disagree with the following statements "
-        "by ticking the appropriate box."
+        "by dragging the slider."
     )
     prompt = "Press any key to continue"
 
@@ -4059,7 +4213,7 @@ def draw_response_frame(screen, font, info_font, trial, trial_idx, total_trials,
     )
 
     # Info boxes + connectors
-    box_offset = ui(80)
+    box_offset = ui(INFO_BOX_OFFSET_BASE)
     diag = box_offset / math.sqrt(2.0)
 
     box1_tl = (x1 + diag, y1 - diag)
@@ -4136,7 +4290,7 @@ def draw_response_frame(screen, font, info_font, trial, trial_idx, total_trials,
             small_font=aid_label_font,
             big_font=aid_font,
             label=str(trial.automation),
-            y=ui(20),
+            y=ui(AID_BANNER_Y_BASE),
             confidence_state=confidence_display_state(trial),
         )
 
@@ -4287,7 +4441,7 @@ def run_trial(screen, clock, font, info_font, feedback_font,
                 small_font=aid_label_font,
                 big_font=aid_font,
                 label=str(trial.automation),
-                y=ui(20),
+                y=ui(AID_BANNER_Y_BASE),
                 confidence_state=confidence_display_state(trial),
             )
 
@@ -4644,6 +4798,8 @@ class ATCLabApp:
         self.aid_font.set_bold(True)
 
         self.info_font = pygame.font.Font(font_path, max(10, ui(16)))
+        # Trial geometry keeps both aircraft clear of the aid banner (build_atc_trial)
+        configure_banner_clearance(self.info_font, self.aid_label_font, self.aid_font)
         self.title_font = pygame.font.Font(font_path, max(18, ui(36)))
         self.feedback_font = pygame.font.Font(font_path, max(18, ui(36)))
         self.feedback_font.set_bold(False)
@@ -4723,6 +4879,7 @@ class ATCLabApp:
                 bold_font=self.font_bold,
                 title=title,
                 lines=lines,
+                bottom=btn_rect.top - ui(30),
             )
             self._draw_continue_button(
                 btn_rect,
@@ -5358,6 +5515,8 @@ class ATCLabApp:
                 f"confidence condition={CONFIDENCE_CONDITION}"
             )
 
+        banner_redraws = 0
+        n_built = 0
         for i in range(total_trials):
             planned = self.block_schedule[i]
             trial = build_atc_trial(
@@ -5385,6 +5544,8 @@ class ATCLabApp:
                 aid_confidence=planned["aid_confidence"],
                 confidence_condition=CONFIDENCE_CONDITION,
             )
+            banner_redraws += int(trial.banner_redraws or 0)
+            n_built += 1
  
             res = run_trial(
                 screen=self.screen,
@@ -5410,6 +5571,11 @@ class ATCLabApp:
 
             self.results.append(res)
             self._update_staircase_from_result(trial, res)
+
+        if BANNER_CLEAR_LAYOUT is None:
+            print(f"[{block_name}] Banner clearance off (no layout configured)")
+        else:
+            print(f"[{block_name}] Banner-clearance geometry re-draws: {banner_redraws} over {n_built} trials")
 
     def compute_confidence_summary(self, *, block_name: str, block_order: int) -> Optional[Dict[str, Any]]:
         """Planned (whole schedule) and realised (completed trials) confidence statistics."""

@@ -351,6 +351,8 @@ def render_screens(
     )
     key_mapping = apply_key_mapping(participant)
     fonts = load_fonts()
+    # Example trials keep clear of the aid banner, as the task's trials do.
+    task.configure_banner_clearance(fonts["info_font"], fonts["aid_label_font"], fonts["aid_font"])
     surface = pygame.Surface((width, height))
 
     conflict_seed = seed + 1
