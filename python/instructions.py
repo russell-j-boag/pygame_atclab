@@ -143,8 +143,8 @@ SLIDES = [
             "We will record where you look on the screen with an eye tracker, a small camera below the display.\n\n"
             "Please rest your chin on the chin rest and your forehead against the bar, and keep your head as still "
             "as you can while the trials are running.\n\n"
-            "Before the first block, and sometimes between blocks, you will see a series of dots. Look at the centre "
-            "of each dot until it moves. The experimenter will check the camera between blocks.\n\n"
+            "You will see a series of dots before the first block (and sometimes between blocks), and a single dot "
+            "before every block. Look at the centre of each dot until it moves or disappears.\n\n"
             "You can blink as usual. If you need to move or take a break, wait until the end of a trial."
         ),
     },
