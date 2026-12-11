@@ -2896,7 +2896,7 @@ def run_questionnaire_intro_screen(screen, clock, font, title_font):
         "The following questionnaire relates to your trust in the Automated Decision Aid. "
         "For each item, the scale ranges from strongly disagree to strongly agree. "
         "Please indicate how much you agree or disagree with the following statements "
-        "by ticking the appropriate box."
+        "by dragging the slider."
     )
     prompt = "Press any key to continue"
 
