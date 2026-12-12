@@ -1,8 +1,7 @@
 """python/eyetracker.py: helpers, timing-rule guard, simulated tracker (clock, messages,
 synthetic ASC) and, when SR Research's pylink is installed, pylink's dummy mode
-(pylink.EyeLink(None)) plus the pygame calibration display. pylink-only tests are
-skipped in a Python without pylink (the shared r-pygame env has none until
-0-setup_pygame.R installs it).
+(pylink.EyeLink(None)) plus the pygame calibration display. The dummy-mode tests are
+skipped in a Python without pylink (0-setup_pygame.R installs it in r-pygame).
 """
 
 import importlib.util
@@ -12,6 +11,7 @@ import sys
 import tempfile
 import re
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -90,12 +90,15 @@ class HelperTests(unittest.TestCase):
         with self.assertRaises(et.EyeTrackerError):
             et.make_tracker("tobii")
 
-    @unittest.skipIf(HAVE_PYLINK, "pylink is installed here")
     def test_eyelink_without_pylink_fails_loudly(self):
-        tr = et.make_tracker("eyelink")
-        with self.assertRaises(et.EyeTrackerError) as cm:
-            tr.open_session((1280, 720), {})
-        self.assertIn("sr-research-pylink", str(cm.exception))
+        # sys.modules["pylink"] = None makes "import pylink" raise ImportError, installed or not.
+        for mode in ("eyelink", "dummy"):
+            tr = et.make_tracker(mode)
+            with patch.dict(sys.modules, {"pylink": None}):
+                with self.assertRaises(et.EyeTrackerError) as cm:
+                    tr.open_session((1280, 720), {})
+            self.assertIsInstance(cm.exception.__cause__, ImportError)
+            self.assertIn("sr-research-pylink", str(cm.exception))
 
 
 class TimingRuleTests(unittest.TestCase):
