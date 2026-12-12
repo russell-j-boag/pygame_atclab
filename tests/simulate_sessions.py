@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Simulated participants through the real ATC eye-tracking task code.
 
-Every session runs ``ATCLabApp.run()`` end to end (CALIBRATION then MANUAL,
-AUTOMATION1 (95% aid) and AUTOMATION2 (65% aid) in the participant's
-counterbalanced order, real trial generation with the AOI geometry constraint,
+Every session runs ``ATCLabApp.run()`` end to end (CALIBRATION, not eye-tracked,
+then MANUAL, AUTOMATION1 (95% aid) and AUTOMATION2 (65% aid) in the participant's
+counterbalanced order, each as N_PARTS consecutive parts with a break between
+them; real trial generation with the AOI geometry constraint, per-part
 schedules, staircase, response windows, CSV writers) under the SDL *dummy*
 video driver with a deterministic fake PTB clock/queue (``tests/fake_timing.py``)
 and the ``simulated`` eye tracker (python/eyetracker.py) running on its own
@@ -27,13 +28,19 @@ Checks:
   * placement: no blocking tracker call (start/stop recording, calibration,
     drift check, file open/close/transfer) overlaps any response window
     [onset, response or deadline], from the tracker's GetSecs log;
+  * session structure: blocks and parts in the allocated order with parts back to
+    back; per-part sizes; CALIBRATION rows untracked (et_mode none, blank tracker
+    columns, no TRIALID, no EDF/ASC, no tracker row) and no tracker call during it;
+    one EDF / tracker row / drift check per main-block part; the first tracker
+    set-up (calibration) at part 1 of the first condition, the operator screen
+    before every later part; one BREAK screen between consecutive parts;
   * then the whole chain: collate_data.R -> tests/validate_collated_data.R ->
     analysis/prepare_dmc_trials.py -> analysis/check_dmc_input.R ->
     analysis/check_linear_models.R -> analysis/gaze_measures.py on the simulated
     ASC files vs the tracker's true gaze measures.
 
 Usage:
-  python tests/simulate_sessions.py                       # 3 full-length participants
+  python tests/simulate_sessions.py                       # 3 full-length participants (300 + 6 x 200 trials)
   python tests/simulate_sessions.py --pilot --participants 999
   python tests/simulate_sessions.py --outdir /tmp/sim --seed 7 --stub-draw
 """
@@ -107,7 +114,7 @@ P_FOLLOW = {0.95: .85, 0.65: .55}               # p(follow the aid) by aid relia
 FIXATION_S, INTERTRIAL_S = .75, .40
 
 GT_FIELDS = [
-    "participant_id", "seq", "block", "trial_idx", "edge_case", "stall_s", "stimulus", "aid_label",
+    "participant_id", "seq", "block", "part", "trial_idx", "edge_case", "stall_s", "stimulus", "aid_label",
     "reliability", "followed_aid_planned", "planned_key", "planned_response",
     "planned_offset_s", "planned_key_s", "expected_onset_s", "expected_rt_s", "expected_response",
     "expected_correct", "expected_outcome", "expected_n_ignored", "fixation_onset_s", "feedback_onset_s",
@@ -143,6 +150,7 @@ class SimParticipant(SimTiming):
         self.rng = rng
         self.seq = 0
         self.block = None
+        self.part = None
         self.label = None
         self.held_key = None
         self.scheduled = False
@@ -251,7 +259,7 @@ class SimParticipant(SimTiming):
         response = ("conflict" if says_conflict else "nonconflict") if counted else "TIMEOUT"
         correct = int(says_conflict == truth_conflict) if counted else None
         self.truth.append(dict(
-            participant_id=self.pid, seq=self.seq + 1, block=self.block, trial_idx=trial_idx + 1,
+            participant_id=self.pid, seq=self.seq + 1, block=self.block, part=self.part, trial_idx=trial_idx + 1,
             edge_case=label, stall_s=self.stall, stimulus=trial.conflict_status,
             aid_label=trial.automation or "", reliability="" if reliability is None else reliability,
             followed_aid_planned=int(follow) if aided else "",
@@ -280,7 +288,7 @@ def load_ground_truth(path):
     with Path(path).open(newline="") as f:
         for r in csv.DictReader(f):
             g = dict(r)
-            for k in ("participant_id", "seq", "trial_idx", "expected_n_ignored"):
+            for k in ("participant_id", "seq", "part", "trial_idx", "expected_n_ignored"):
                 g[k] = int(g[k])
             for k in ("stall_s", "expected_onset_s"):
                 g[k] = float(g[k])
@@ -306,7 +314,8 @@ def compare_rows(truth, rows):
             if not cond:
                 problems.append(msg)
 
-        check(r["block"] == g["block"] and int(r["trial_idx"]) == g["trial_idx"], "block/trial order")
+        check(r["block"] == g["block"] and int(r["part"]) == int(g["part"]) and int(r["trial_idx"]) == g["trial_idx"],
+              "block/part/trial order")
         check(r["participant_id"] == str(g["participant_id"]), "participant_id")
         check(r["rt_timing_version"] == rt.TIMING_VERSION, "rt_timing_version")
         check(r["display_sync"] == "dummy_driver", "display_sync")
@@ -340,7 +349,7 @@ def compare_rows(truth, rows):
         elif g["stall_s"] == 0:
             check(late == 0, "unexpected late flips")
         if problems:
-            failures.append(f"p{g['participant_id']} seq {g['seq']} {g['block']}#{g['trial_idx']} "
+            failures.append(f"p{g['participant_id']} seq {g['seq']} {g['block']} P{g['part']}#{g['trial_idx']} "
                             f"[{lab}]: " + "; ".join(problems))
         else:
             s["ok"] += 1
@@ -406,10 +415,9 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
                                    drift_ppm=TRACKER_DRIFT_PPM, seed=seed * 31 + int(pid),
                                    send_latency_s=TRACKER_SEND_LATENCY_S, advance_fn=sim.wait)
         app.tracker = tracker
-        blocks = {str(b["name"]).upper(): b for b in task.BLOCKS}
-        n_total = app._block_n_trials(blocks["CALIBRATION"]) + sum(
-            app._block_n_trials(blocks[name]) for name in task.MAIN_BLOCK_NAMES)
+        n_total = sum(app._block_n_trials(b) for b in task.BLOCKS)
         sim.labels = assign_edge_cases(n_total, rng)
+        flow = []                                         # screens and tracker set-up, in order
 
         def wait(seconds):
             def _wait(*a, **k):
@@ -419,10 +427,28 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
             return _wait
 
         orig_prepare = task.ATCLabApp._prepare_block
+        orig_run_part = task.ATCLabApp._run_part
 
         def prepare(self, block, block_name):
             sim.block = block_name
             return orig_prepare(self, block, block_name)
+
+        def run_part(self, **kw):
+            sim.part = int(kw["part"])
+            flow.append(("part", kw["block_name"], int(kw["part"]), sim.t))
+            out = orig_run_part(self, **kw)
+            flow.append(("part_end", kw["block_name"], int(kw["part"]), sim.t))
+            return out
+
+        def break_screen(*a, **k):
+            assert not sim.active, "BREAK screen shown while the response queue is running"
+            flow.append(("break", sim.block, sim.part, sim.t))
+            sim.wait(30.0)
+            return {"quit": False}
+
+        def operator_screen(*a, **k):
+            flow.append(("operator", sim.block, sim.part, sim.t))
+            return "continue"
 
         fake_time = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")})
         fake_time.perf_counter = sim.now
@@ -430,7 +456,8 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
             ("draw_response_frame", sim.draw),
             ("run_pretrial_fixation", sim.show_fixation),
             ("run_intertrial_screen", sim.show_feedback),
-            ("run_et_operator_screen", lambda *a, **k: "continue"),
+            ("run_et_operator_screen", operator_screen),
+            ("run_break_screen", break_screen),
             ("time", fake_time),
             ("PsychtoolboxKeyboard", lambda *a, **k: sim),
             ("run_participant_number_screen", lambda *a, **k: {"participant": int(pid)}),
@@ -446,6 +473,7 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
         enter(patch.object(task.ATCLabApp, "show_instructions", lambda self: None))
         enter(patch.object(task.ATCLabApp, "show_block_instructions", lambda self, name: {"quit": False}))
         enter(patch.object(task.ATCLabApp, "_prepare_block", prepare))
+        enter(patch.object(task.ATCLabApp, "_run_part", run_part))
         enter(patch.object(pygame.display, "flip", sim.flip))
         enter(patch.object(pygame.event, "get", lambda *a, **k: []))
         app.run()
@@ -455,6 +483,7 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
         raise RuntimeError(f"no b00_ALL file written for participant {pid}")
     with matches[-1].open(newline="") as f:
         rows = list(csv.DictReader(f))
+    tracker.flow = flow
     return sim.truth, rows, wall, tracker
 
 
@@ -474,12 +503,28 @@ def _trial_messages(tracker):
     return out
 
 
+UNTRACKED_BLANK = ("edf_file", "et_trialid", "et_clock_getsecs_s", "et_clock_tracker_ms", "et_clock_gap_ms",
+                   "et_onset_tracker_ms", "et_msg_max_send_ms", "et_n_msgs_in_window")
+
+
 def check_tracker_messages(truth, rows, tracker):
     """Message time - offset vs the true event time on the tracker clock (< 1 ms);
-    et_onset_tracker_ms (clock pair) vs truth (< 0.1 ms); exactly one message per window."""
+    et_onset_tracker_ms (clock pair) vs truth (< 0.1 ms); exactly one message per window.
+    Untracked rows (CALIBRATION) must say et_mode none with every other tracker column blank,
+    and the tracker must have no TRIALID for them."""
     msgs = _trial_messages(tracker)
     failures, worst, n = [], defaultdict(float), Counter()
+    n_tracked = 0
     for g, r in zip(truth, rows):
+        if task.block_is_eye_tracked(r["block"]) != (r["et_mode"] != "none"):
+            failures.append(f"{r['block']} P{r['part']}#{r['trial_idx']}: et_mode {r['et_mode']}")
+            continue
+        if r["et_mode"] == "none":
+            filled = [k for k in UNTRACKED_BLANK if r[k] != ""]
+            if filled:
+                failures.append(f"{r['block']} P{r['part']}#{r['trial_idx']}: tracker columns not blank: {filled}")
+            continue
+        n_tracked += 1
         tid = r["et_trialid"]
         lines = msgs.get(tid)
         if lines is None:
@@ -516,7 +561,81 @@ def check_tracker_messages(truth, rows, tracker):
             failures.append(f"{tid} et_onset_tracker_ms error {err}")
         if r["et_n_msgs_in_window"] != "1":
             failures.append(f"{tid}: {r['et_n_msgs_in_window']} messages in the response window")
+    if len(msgs) != n_tracked:
+        failures.append(f"{len(msgs)} TRIALIDs sent for {n_tracked} eye-tracked trials")
     return failures, {k: dict(n=n[k], max_abs_err_ms=round(worst[k], 6)) for k in sorted(n)}
+
+
+def check_session_structure(pid, rows, tracker, output_dir, *, pilot):
+    """Blocks and parts in the allocated order, back to back; per-part sizes; no tracker activity
+    and no EDF during CALIBRATION; one EDF, tracker row and drift check per main-block part;
+    the first set-up at part 1 of the first condition; BREAK screens between parts."""
+    fails = []
+    alloc = task.counterbalance_allocation_for_participant(pid)
+    blocks = {str(b["name"]).upper(): b for b in task.BLOCKS}
+    order = ["CALIBRATION", *alloc["block_order"]]
+    expected = [(b, p + 1, n) for b in order for p, n in enumerate(task.block_part_sizes(blocks[b], pilot=pilot))]
+    seen = []
+    for r in rows:
+        key = (r["block"], int(r["part"]))
+        if not seen or tuple(seen[-1][:2]) != key:
+            seen.append([*key, 0])
+        seen[-1][2] += 1
+    if [tuple(x) for x in seen] != expected:
+        fails.append(f"block/part sequence {seen} != {expected}")
+    for k, (b, part, n) in enumerate(expected, 1):
+        sub = [r for r in rows if r["block"] == b and int(r["part"]) == part]
+        offset = sum(m for bb, pp, m in expected if bb == b and pp < part)
+        if [int(r["trial_idx"]) for r in sub] != list(range(1, n + 1)) or \
+                [int(r["block_trial_idx"]) for r in sub] != list(range(offset + 1, offset + n + 1)):
+            fails.append(f"{b} part {part}: trial_idx / block_trial_idx not 1..{n} / {offset + 1}..{offset + n}")
+        if len({r["block_idx"] for r in sub}) != 1 or sub and int(sub[0]["block_idx"]) != order.index(b) + 1:
+            fails.append(f"{b} part {part}: block_idx is not the block's position {order.index(b) + 1}")
+    tracked = [(b, p) for b, p, _ in expected if task.block_is_eye_tracked(b)]
+    # Per-launch tracker CSV: one row per recorded part, in order; set-up only at the first.
+    et_csv = sorted(Path(output_dir).glob(f"results_p{int(pid):03d}_*_EYETRACKING.csv"))
+    with et_csv[-1].open(newline="") as f:
+        et_rows = list(csv.DictReader(f))
+    if [(r["block"], int(r["part"])) for r in et_rows] != tracked:
+        fails.append(f"tracker rows {[(r['block'], r['part']) for r in et_rows]} != {tracked}")
+    if [r["calibration_done"] for r in et_rows] != ["1"] + ["0"] * (len(tracked) - 1):
+        fails.append(f"calibration_done {[r['calibration_done'] for r in et_rows]}: set-up not only at the first part")
+    if any(r["drift_check_status"] != "ok" for r in et_rows):
+        fails.append("a recorded part has no drift check")
+    hosts = [r["edf_host_name"] for r in et_rows]
+    if len(set(hosts)) != len(hosts) or not all(len(h) <= 8 for h in hosts):
+        fails.append(f"EDF host names not unique / <= 8 characters: {hosts}")
+    edfs = {r["edf_file"] for r in rows if r["et_mode"] != "none"}
+    if len(edfs) != len(tracked) or any(f"_{u}" in e for e in edfs for u in task.UNTRACKED_BLOCKS):
+        fails.append(f"{len(edfs)} EDF names on trial rows for {len(tracked)} recorded parts: {sorted(edfs)}")
+    for u in task.UNTRACKED_BLOCKS:
+        if list(Path(output_dir).glob(f"results_p{int(pid):03d}_*_{u}*.asc")) or \
+                list(Path(output_dir).glob(f"results_p{int(pid):03d}_*_{u}*.edf")):
+            fails.append(f"an EDF / ASC file exists for {u}")
+    # Tracker calls: none (apart from connecting) until CALIBRATION is over.
+    flow = tracker.flow
+    calib_end = max(t for kind, b, p, t in flow if kind == "part_end" and not task.block_is_eye_tracked(b))
+    early = [name for name, t0, _ in tracker.blocking_log if t0 < calib_end and name != "open_session"]
+    if early:
+        fails.append(f"tracker calls during CALIBRATION: {Counter(early)}")
+    calls = [name for name, _, _ in tracker.blocking_log if name in ("open_block_file", "calibrate", "drift_check")]
+    exp_calls = ["open_block_file", "calibrate", "drift_check"] + ["open_block_file", "drift_check"] * (len(tracked) - 1)
+    if calls != exp_calls:
+        fails.append(f"set-up calls {calls[:8]}... != open, calibrate, drift, then open, drift per part")
+    first_cal = next(t0 for name, t0, _ in tracker.blocking_log if name == "calibrate")
+    first_part = next(t for kind, b, p, t in flow if kind == "part" and (b, p) == tracked[0])
+    next_part = [t for kind, b, p, t in flow if kind == "part" and (b, p) == tracked[1]] if len(tracked) > 1 else []
+    if not (first_part <= first_cal and (not next_part or first_cal < next_part[0])):
+        fails.append("the first calibration is not at part 1 of the first condition")
+    breaks = [(b, p) for kind, b, p, t in flow if kind == "break"]
+    exp_breaks = [(b, p) for b, p, _ in expected if p < len(task.block_part_sizes(blocks[b], pilot=pilot))]
+    if breaks != exp_breaks:
+        fails.append(f"BREAK screens after {breaks} != {exp_breaks}")
+    operator = [(b, p) for kind, b, p, t in flow if kind == "operator"]
+    if len(operator) != len(tracked) - 1:
+        fails.append(f"{len(operator)} operator screens for {len(tracked) - 1} later recorded parts")
+    return fails, dict(parts=[f"{b}:{p}:{n}" for b, p, n in expected], tracker_rows=len(et_rows),
+                       edf_host_names=hosts, break_screens=len(breaks), operator_screens=len(operator))
 
 
 def check_placement(truth, rows, tracker):
@@ -598,6 +717,7 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
     all_truth, failures, per_label, walls, n_rows = [], [], defaultdict(Counter), {}, 0
     max_err = defaultdict(float)
     msg_failures, msg_stats, placement, gaze_truth = [], {}, {}, []
+    structure_failures, structure = [], {}
     for pid in participants:
         truth, rows, wall, tracker = run_participant(pid, outdir / "output", pilot=pilot, seed=seed,
                                                      stub_draw=stub_draw)
@@ -612,6 +732,9 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
             cur = msg_stats.setdefault(k, dict(n=0, max_abs_err_ms=0.0))
             cur["n"] += v["n"]
             cur["max_abs_err_ms"] = max(cur["max_abs_err_ms"], v["max_abs_err_ms"])
+        sf, sstats = check_session_structure(pid, rows, tracker, outdir / "output", pilot=pilot)
+        structure_failures += [f"p{pid} {x}" for x in sf]
+        structure[int(pid)] = sstats
         pb, pstats = check_placement(truth, rows, tracker)
         failures += [f"p{pid} placement: {x}" for x in pb[:20]]
         placement[int(pid)] = pstats
@@ -623,7 +746,8 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
         if verbose:
             print(f"[SIM] participant {pid}: {len(rows)} trials in {wall:.1f} s wall "
                   f"({1000 * wall / max(1, len(rows)):.1f} ms/trial); {len(f)} row mismatches; "
-                  f"{len(mf)} message-timing failures; placement {pstats['violations']} violations", flush=True)
+                  f"{len(mf)} message-timing failures; {len(sf)} structure failures; "
+                  f"placement {pstats['violations']} violations", flush=True)
     with (outdir / "ground_truth.csv").open("w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=GT_FIELDS)
         w.writeheader()
@@ -647,8 +771,10 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
         tracker_messages=dict(failures=len(msg_failures), first_failures=msg_failures[:20],
                               tolerance_ms=MSG_TOL_MS, by_event=msg_stats),
         placement=placement,
+        session_structure=dict(failures=len(structure_failures), first_failures=structure_failures[:20],
+                               by_participant=structure),
         chain={k: ({kk: vv for kk, vv in v.items()} if isinstance(v, dict) else v) for k, v in steps.items()},
-        passed=(not failures and not msg_failures and chain_ok and "skipped" not in steps
+        passed=(not failures and not msg_failures and not structure_failures and chain_ok and "skipped" not in steps
                 and all(p["violations"] == 0 for p in placement.values())),
     )
     (outdir / "simulation_report.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -669,7 +795,11 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
         for pid, p in placement.items():
             print(f"[PLACEMENT] p{pid}: {p['n_blocking_calls']} blocking calls, {p['n_windows']} windows, "
                   f"{p['violations']} violations, min clearance {p['min_clearance_ms']} ms")
-        for line in failures[:20] + msg_failures[:20]:
+        for pid, st in structure.items():
+            print(f"[STRUCTURE] p{pid}: {len(st['parts'])} parts, {st['tracker_rows']} recorded "
+                  f"(EDFs {', '.join(st['edf_host_names'])}), {st['break_screens']} BREAK screens, "
+                  f"{st['operator_screens']} operator screens")
+        for line in failures[:20] + msg_failures[:20] + structure_failures[:20]:
             print("[MISMATCH]", line)
         print(f"\n[SIM] {'PASS' if report['passed'] else 'FAIL'}: {n_rows} trials, {len(failures)} mismatches; "
               f"report: {outdir / 'simulation_report.json'}")
@@ -680,7 +810,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--participants", type=int, nargs="+", default=list(DEFAULT_PARTICIPANTS))
     ap.add_argument("--outdir", type=Path, default=None, help="New output directory (default: a temp dir).")
-    ap.add_argument("--pilot", action="store_true", help="Pilot-length sessions (40 + 3 x 20 trials).")
+    ap.add_argument("--pilot", action="store_true", help="Pilot-length sessions (40 + 3 x 2 x 20 trials).")
     ap.add_argument("--seed", type=int, default=2027)
     ap.add_argument("--stub-draw", action="store_true",
                     help="Skip real frame drawing (timing logic unchanged; ~faster).")

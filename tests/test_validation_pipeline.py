@@ -58,7 +58,7 @@ class PilotChainTests(unittest.TestCase):
         self.assertEqual(self.proc.returncode, 0, self.proc.stdout[-4000:] + self.proc.stderr[-4000:])
         r = self.report
         self.assertTrue(r["passed"])
-        self.assertEqual(r["n_trials"], 100)
+        self.assertEqual(r["n_trials"], 160)         # 40 + 3 conditions x 2 parts x 20
         self.assertEqual(r["row_mismatches"], 0)
         import simulate_sessions as sim
         self.assertEqual(set(r["edge_cases"]), set(sim.EDGE_CASE_RATES) | {"normal"})
@@ -73,23 +73,38 @@ class PilotChainTests(unittest.TestCase):
         self.assertIn("VALIDATION PASS", r["chain"]["validate"]["tail"])
         self.assertIn("DMC INPUT PASS", r["chain"]["check_dmc_input"]["tail"])
         self.assertIn("[GAZE] PASS", r["chain"]["gaze_measures"]["tail"])
-        self.assertIn("0 mismatches", r["chain"]["gaze_measures"]["tail"])
+        self.assertIn("120 trials compared, 0 mismatches", r["chain"]["gaze_measures"]["tail"])
+
+    def test_session_structure_parts_and_recordings(self):
+        s = self.report["session_structure"]
+        self.assertEqual(s["failures"], 0, s["first_failures"])
+        st = s["by_participant"]["6"]
+        self.assertEqual((len(st["parts"]), st["tracker_rows"], st["break_screens"]), (7, 6, 3))
+        with (self.out / "data" / "data_eye_tracking_tracker_blocks.csv").open(newline="") as f:
+            tb = list(csv.DictReader(f))
+        with (self.out / "data" / "data_eye_tracking.csv").open(newline="") as f:
+            rows = list(csv.DictReader(f))
+        order = rows[0]["block_order"].split("|")
+        self.assertEqual([(r["block"], r["part"]) for r in tb], [(b, p) for b in order for p in ("1", "2")])
+        self.assertEqual([r["calibration_done"] for r in tb], ["1", "0", "0", "0", "0", "0"])
+        self.assertEqual({r["et_mode"] for r in rows if r["block"] == "CALIBRATION"}, {"none"})
+        self.assertEqual({r["et_mode"] for r in rows if r["block"] != "CALIBRATION"}, {"simulated"})
 
     def test_tracker_message_timing_and_placement(self):
         r = self.report
         tm = r["tracker_messages"]
         self.assertEqual(tm["failures"], 0, tm["first_failures"])
         for word in ("STIM_ONSET", "FIXATION_ONSET", "FEEDBACK_ONSET"):
-            self.assertEqual(tm["by_event"][word]["n"], 100, word)
+            self.assertEqual(tm["by_event"][word]["n"], 120, word)     # main blocks only
             self.assertLess(tm["by_event"][word]["max_abs_err_ms"], 1.0 + 1e-3, word)
-        self.assertEqual(tm["by_event"]["RESPONSE"]["n"] + tm["by_event"].get("TIMEOUT", {"n": 0})["n"], 100)
+        self.assertEqual(tm["by_event"]["RESPONSE"]["n"] + tm["by_event"].get("TIMEOUT", {"n": 0})["n"], 120)
         self.assertLess(tm["by_event"]["et_onset_tracker_ms"]["max_abs_err_ms"], 0.1)
         p = r["placement"]["6"]
         self.assertEqual(p["violations"], 0)
-        self.assertEqual(p["n_windows"], 100)
+        self.assertEqual(p["n_windows"], 160)
         self.assertGreater(p["min_clearance_ms"], 0)
-        self.assertEqual(p["calls"]["start_recording"], 100)
-        self.assertEqual(p["calls"]["stop_recording"], 100)
+        self.assertEqual(p["calls"]["start_recording"], 120)
+        self.assertEqual(p["calls"]["stop_recording"], 120)
 
     def test_comparator_detects_a_2ns_rt_error(self):
         import simulate_sessions as sim
@@ -105,10 +120,10 @@ class PilotChainTests(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("rt error", failures[0])
 
-    def corrupted(self, mutate):
+    def corrupted(self, mutate, name="data_eye_tracking.csv"):
         dest = Path(self.td.name) / f"bad_{mutate.__name__}"
         shutil.copytree(self.out / "data", dest)
-        path = dest / "data_eye_tracking.csv"
+        path = dest / name
         with path.open(newline="") as f:
             rows = list(csv.DictReader(f))
         mutate(rows)
@@ -153,6 +168,59 @@ class PilotChainTests(unittest.TestCase):
             self.assertEqual(run.returncode, 1, mutate.__name__)
             self.assertIn(expect, run.stdout, mutate.__name__)
 
+    def test_validator_rejects_wrong_parts_and_recordings(self):
+        def swapped_parts(rows):
+            for r in rows:
+                if r["block"] == "MANUAL":
+                    r["part"] = {"1": "2", "2": "1"}[r["part"]]
+
+        def aid_error_moved_between_parts(rows):      # condition total still exact, parts not
+            a2 = [r for r in rows if r["block"] == "AUTOMATION2"]
+            next(r for r in a2 if r["part"] == "1" and float(r["aid_correct"]) == 1)["aid_correct"] = "0"
+            next(r for r in a2 if r["part"] == "2" and float(r["aid_correct"]) == 0)["aid_correct"] = "1"
+
+        def recorded_calibration(rows):
+            r = next(r for r in rows if r["block"] == "CALIBRATION")
+            r["et_mode"], r["edf_file"] = "simulated", "x_b01_CALIBRATION.asc"
+
+        def one_edf_for_two_parts(rows):
+            main = [r for r in rows if r["block"] == "MANUAL"]
+            for r in main:
+                r["edf_file"] = main[0]["edf_file"]
+
+        def missing_part_edf(tb):
+            del tb[3]
+
+        def calibration_edf_row(tb):
+            tb.append(dict(tb[0], block="CALIBRATION", block_idx="1", part="1"))
+
+        def late_first_setup(tb):
+            tb[0]["calibration_done"], tb[1]["calibration_done"] = "0", "1"
+
+        trials, tracker = "data_eye_tracking.csv", "data_eye_tracking_tracker_blocks.csv"
+        for mutate, name, expect in (
+                (swapped_parts, trials, "FAIL  participant 6 parts consecutive and in order"),
+                (aid_error_moved_between_parts, trials, "FAIL  participant 6 AUTOMATION2 part 1: 12/20 aid-correct"),
+                (recorded_calibration, trials, "FAIL  et_mode == none on CALIBRATION rows"),
+                (one_edf_for_two_parts, trials, "FAIL  one EDF per main-block part"),
+                (missing_part_edf, tracker, "FAIL  one tracker row (EDF) for every main-block part"),
+                (calibration_edf_row, tracker, "FAIL  no tracker row (EDF) for CALIBRATION"),
+                (late_first_setup, tracker, "FAIL  first tracker set-up")):
+            with self.subTest(mutate.__name__):
+                dest = self.corrupted(mutate, name)
+                run = self.rscript(ROOT / "tests" / "validate_collated_data.R", dest,
+                                   "--allow-dummy-display", "--expect-pilot")
+                self.assertEqual(run.returncode, 1)
+                self.assertIn(expect, run.stdout)
+                if mutate is aid_error_moved_between_parts:
+                    self.assertIn("PASS  participant 6 AUTOMATION2 (all parts): 26/40 aid-correct", run.stdout)
+        prep = subprocess.run([sys.executable, str(ROOT / "analysis" / "prepare_dmc_trials.py"), "--data",
+                               str(Path(self.td.name) / "bad_swapped_parts"), "--out",
+                               str(Path(self.td.name) / "dmc_swapped"), "--include-pilot"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(prep.returncode, 1)
+        self.assertIn("parts not in presented order", prep.stderr)
+
     def test_validator_requires_eyelink_on_real_data(self):
         dest = Path(self.td.name) / "as_real"
         shutil.copytree(self.out / "data", dest)
@@ -168,7 +236,7 @@ class PilotChainTests(unittest.TestCase):
                 w.writerows(rows)
         run = self.rscript(ROOT / "tests" / "validate_collated_data.R", dest, "--allow-dummy-display")
         self.assertEqual(run.returncode, 1)
-        self.assertIn("FAIL  et_mode == eyelink on every non-pilot row", run.stdout)
+        self.assertIn("FAIL  et_mode == eyelink on every non-pilot main-block row", run.stdout)
         run = self.rscript(ROOT / "tests" / "validate_collated_data.R", dest, "--allow-dummy-display",
                            "--allow-no-eyetracker")
         self.assertNotIn("FAIL  et_mode == eyelink", run.stdout)
@@ -187,10 +255,12 @@ class PilotChainTests(unittest.TestCase):
             rows = list(csv.DictReader(f))
         self.assertEqual([r["sync_mode"] for r in rows], ["dummy_driver"])
         with (self.out / "ground_truth.csv").open() as f:
-            self.assertEqual(len(list(csv.DictReader(f))), 100)
+            self.assertEqual(len(list(csv.DictReader(f))), 160)
         with (self.out / "gaze_truth.csv").open() as f:
-            self.assertEqual(len(list(csv.DictReader(f))), 100)
-        self.assertEqual(len(list((self.out / "output").glob("results_p006_*_PILOT_b0[1-4]_*.asc"))), 4)
+            self.assertEqual(len(list(csv.DictReader(f))), 120)
+        ascs = sorted(p.name for p in (self.out / "output").glob("results_p006_*_PILOT_b0*.asc"))
+        self.assertEqual(len(ascs), 6)
+        self.assertFalse(any("CALIBRATION" in n for n in ascs))
 
 
 if __name__ == "__main__":

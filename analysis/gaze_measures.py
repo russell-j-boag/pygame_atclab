@@ -5,10 +5,13 @@ Input
   * data_eye_tracking.csv (collate_data.R): one row per trial with et_trialid,
     edf_file and the padded AOIs at stimulus onset (aoi_<name>_{x,y,w,h,vx,vy},
     px and px/s; AID and TIMER static, AC1/AC2 move with their aircraft).
-  * One ASC file per block. On the lab PC convert each EDF with SR Research's
-    edf2asc (EyeLink Developers Kit, or File > Convert in Data Viewer):
-        edf2asc -y results_p001_20270301_101500_b02_MANUAL.edf
-    which writes results_..._b02_MANUAL.asc beside it (-y overwrites; keep the
+    CALIBRATION is not eye-tracked: its rows (et_mode none, no EDF) are skipped,
+    as are rows from dummy / none sessions.
+  * One ASC file per recorded part (each main block has N_PARTS parts, each with
+    its own EDF). On the lab PC convert each EDF with SR Research's edf2asc
+    (EyeLink Developers Kit, or File > Convert in Data Viewer):
+        edf2asc -y results_p001_20270301_101500_b02_MANUAL_P1.edf
+    which writes results_..._b02_MANUAL_P1.asc beside it (-y overwrites; keep the
     samples: do not pass -ns / -nmsg / -e). The simulated tracker
     (--eyetracker simulated) writes the same ASC layout directly.
 
@@ -54,7 +57,8 @@ AOI_ORDER = ("AID", "AC1", "AC2", "TIMER")
 BASELINE_MS = 200.0
 ONSET_TOL_MS = 1.0   # + half the clock-pair gap + 0.1 ms drift allowance, per trial
 OUT_FIELDS = (
-    "participant_id", "run_timestamp", "block", "block_idx", "trial_idx", "et_trialid", "edf_file",
+    "participant_id", "run_timestamp", "block", "block_idx", "part", "trial_idx", "block_trial_idx",
+    "et_trialid", "edf_file",
     "onset_ms", "end_ms", "window_ms", "onset_vs_clock_pair_ms",
     "first_fix_latency_aid_ms", "dwell_aid_ms", "dwell_ac1_ms", "dwell_ac2_ms", "dwell_stim_ms", "dwell_timer_ms",
     "prop_aid", "prop_stim", "n_fixations", "n_transitions_aid_stim", "n_blinks",
@@ -246,8 +250,8 @@ def compute(data_dir, asc_dir, *, include_pilot=False, eye=None):
         trials = cache[edf]
         tr = trials.get(r["et_trialid"]) if trials else None
         m = trial_measures(tr, r) if tr else {k: "" for k in OUT_FIELDS}
-        m.update({k: r.get(k, "") for k in ("participant_id", "run_timestamp", "block", "block_idx", "trial_idx",
-                                            "et_trialid", "edf_file")})
+        m.update({k: r.get(k, "") for k in ("participant_id", "run_timestamp", "block", "block_idx", "part",
+                                            "trial_idx", "block_trial_idx", "et_trialid", "edf_file")})
         if tr is None and trials is not None:
             missing.append(f"{edf}:{r['et_trialid']}")
         out.append(m)

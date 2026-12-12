@@ -8,7 +8,9 @@
 # (manifest + sha256 integrity, observation mask, unique contiguous trials) and
 # vat_data() in R/virus_atc.R (ATC deadline/censoring/coding and per-subject
 # block structure, reliability_x coding: 0 on MANUAL (Aid NONE), +/-.5 on the
-# 95% / 65% aid blocks, one value per task block).
+# 95% / 65% aid blocks, one value per task block), plus this task's parts: each
+# task block is its parts back to back (part 1, 2, ...; part_trial 1..n within each),
+# as recorded in the manifest.
 
 suppressPackageStartupMessages(library(jsonlite))
 
@@ -51,8 +53,8 @@ for (s in unique(d$subjects)) {
 }
 
 # --- vat_data() (ATC branch) --------------------------------------------------
-req <- c("subjects", "trials", "task", "task_block", "block_trial", "phase", "reliability_x", "S", "Aid", "R",
-         "rt", "deadline", "timeout", "observe", "strength", "time", "learn")
+req <- c("subjects", "trials", "task", "task_block", "block_trial", "part", "part_trial", "block", "phase",
+         "reliability_x", "S", "Aid", "R", "rt", "deadline", "timeout", "observe", "strength", "time", "learn")
 chk(all(req %in% names(d)), "required DMC columns present")
 chk(!anyNA(d$subjects) && all(d$task == "atc") && all(d$deadline == m$observation_policy$deadline_s),
     "subjects present, task == atc, deadline == 10")
@@ -83,6 +85,11 @@ for (x in split(d, d$subjects)) {
   for (zb in split(x, x$task_block)) {
     chk(identical(as.integer(zb$block_trial), seq_len(nrow(zb))) && length(unique(zb$reliability_x)) == 1,
         sprintf("%s block %d: block_trial 1..n, one reliability_x", s, zb$task_block[1]))
+    n_parts <- m$parts$n_parts[[zb$block[1]]]
+    part_ok <- identical(as.integer(rle(zb$part)$values), seq_len(n_parts)) &&
+      all(vapply(split(zb$part_trial, zb$part), function(v) identical(as.integer(v), seq_along(v)), logical(1)))
+    chk(part_ok, sprintf("%s block %d: parts 1..%d back to back, part_trial 1..n within each",
+                         s, zb$task_block[1], n_parts))
   }
 }
 
