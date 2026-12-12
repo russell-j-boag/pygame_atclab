@@ -59,8 +59,9 @@ the minimum spacing between regions.
   the 53 cm / 60 cm placeholders (EyeLink default 0.88 × 0.83). **Check on each mount that the
   tracker holds the pupil and the corneal reflection at the corner targets.** If it cannot, tell
   the developer before data collection; the area is logged per part in `_EYETRACKING.csv`.
-- **Viewing distance:** SR Research lists a trackable range of 32° × 25° for the desktop mount
-  (±16° × ±12.5° from the centre; 60° × 40° for the tower mount). At the placeholders the outer
+- **Viewing distance:** SR Research's EyeLink 1000 Plus specifications list a trackable range of
+  32° × 25° for the desktop mount (±16° × ±12.5° from the centre; 60° × 40° for the tower mount).
+  Check the figure for the EyeLink 1000 in its manual. At the placeholders the outer
   targets are 22° to the left and right, and even the EyeLink default area reaches 21°. On a
   53 cm wide screen they come within 16° at about 86 cm or further. Settle the viewing distance
   with this in mind and pass the measured value to the task.
