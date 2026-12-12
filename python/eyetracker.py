@@ -50,6 +50,7 @@ DEFAULT_EYELINK_IP = "100.1.1.1"
 SAMPLE_RATE_HZ = 1000
 CALIBRATION_TYPE = "HV9"
 PUPIL_MODE = "AREA"                 # EyeLink default (pupil_size_diameter = NO)
+CALIBRATION_AREA_DEFAULT = (0.88, 0.83)   # EyeLink default calibration / validation area (x, y)
 PREROLL_S = 0.100                   # recording starts this long before the fixation cross
 POSTROLL_S = 0.100                  # and stops this long after the feedback screen ends
 CLOCK_PAIR_REPEATS = 5              # GetSecs-trackerTime-GetSecs repeats; keep the tightest
@@ -71,7 +72,8 @@ ET_BLOCK_FIELDS = (
     "calibration_done", "calibration_result", "validation_avg_err_deg", "validation_max_err_deg",
     "validation_eye", "validation_meets_recommendation", "validation_message",
     "drift_check_status", "drift_check_message",
-    "sample_rate_hz", "eye_tracked", "pupil_mode", "calibration_type", "screen_pixel_coords",
+    "sample_rate_hz", "eye_tracked", "pupil_mode", "calibration_type", "calibration_area_proportion",
+    "validation_area_proportion", "screen_pixel_coords",
     "screen_width_cm", "view_distance_cm", "px_per_deg", "tracker_version", "eyelink_ip",
     "n_trials_recorded", "blocking_calls_in_window", "logged_utc",
 )
@@ -167,12 +169,24 @@ def meets_recommendation(avg, mx) -> str:
         return ""
 
 
+def area_text(area) -> str:
+    return f"{float(area[0]):.2f} {float(area[1]):.2f}"
+
+
 def setup_commands(width: int, height: int, *, sample_rate: int = SAMPLE_RATE_HZ,
-                   calibration_type: str = CALIBRATION_TYPE) -> List[str]:
-    """Tracker configuration sent at connect (the SCALED surface is the pixel space)."""
+                   calibration_type: str = CALIBRATION_TYPE,
+                   calibration_area=CALIBRATION_AREA_DEFAULT) -> List[str]:
+    """Tracker configuration sent at connect (the SCALED surface is the pixel space).
+
+    calibration_area: (x, y) fraction of the screen spanned by the calibration and
+    validation targets, centred (the task widens it so the targets reach its fixed AOIs,
+    at least 1 deg inside the screen edge: atclab.calibration_area_proportion).
+    """
     return [
         f"screen_pixel_coords = 0 0 {int(width) - 1} {int(height) - 1}",
         f"calibration_type = {calibration_type}",
+        f"calibration_area_proportion = {area_text(calibration_area)}",
+        f"validation_area_proportion = {area_text(calibration_area)}",
         f"sample_rate {int(sample_rate)}",
         "pupil_size_diameter = NO",          # record pupil AREA (EyeLink default)
         "file_event_filter = LEFT,RIGHT,FIXATION,SACCADE,BLINK,MESSAGE,BUTTON,INPUT",
@@ -308,12 +322,18 @@ class BaseTracker:
     def edf_file_for_rows(self) -> str:
         return os.path.basename(self.edf_local_path) if self.edf_local_path else ""
 
+    def calibration_area(self) -> Tuple[float, float]:
+        area = self.geometry.get("calibration_area_proportion")
+        return tuple(float(v) for v in area) if area else CALIBRATION_AREA_DEFAULT
+
     def session_fields(self) -> Dict[str, Any]:
         w, h = self.screen_size
         return {
             "et_mode": self.mode, "sample_rate_hz": SAMPLE_RATE_HZ if self.mode != "none" else "",
             "eye_tracked": self.eye_tracked, "pupil_mode": PUPIL_MODE if self.mode != "none" else "",
             "calibration_type": CALIBRATION_TYPE if self.mode != "none" else "",
+            "calibration_area_proportion": area_text(self.calibration_area()) if self.mode != "none" else "",
+            "validation_area_proportion": area_text(self.calibration_area()) if self.mode != "none" else "",
             "screen_pixel_coords": f"0 0 {w - 1} {h - 1}" if w else "",
             "tracker_version": self.tracker_version, "eyelink_ip": self.ip,
             "screen_width_cm": self.geometry.get("screen_width_cm", ""),
@@ -338,6 +358,10 @@ class NullTracker(BaseTracker):
 
 
 # ---------------------------------------------------------------- simulated
+
+SIM_AOI_NAMES = ("AID", "AC1", "AC2", "TIMER", "PROGRESS", "GUIDE")   # = atclab.AOI_NAMES (a test checks it)
+SIM_OTHER_AOI_WEIGHT = 0.02   # share of simulated fixations on each of TIMER, PROGRESS and GUIDE
+
 
 class SimulatedTracker(BaseTracker):
     """Pure-Python tracker: simulated clock, message log, synthetic ASC per recorded part."""
@@ -392,7 +416,7 @@ class SimulatedTracker(BaseTracker):
         super().open_session(screen_size, geometry)
         with self._blocking("open_session"):
             self.tracker_ms_at(self.clock_fn())
-            self.commands = setup_commands(*self.screen_size)
+            self.commands = setup_commands(*self.screen_size, calibration_area=self.calibration_area())
 
     def open_block_file(self, host_name, local_path, preamble=""):
         with self._blocking("open_block_file"):
@@ -490,7 +514,7 @@ class SimulatedTracker(BaseTracker):
         tvars = self._trial_vars(msgs)
         iareas = self._iareas(msgs)
         # AOIs known for this trial: exact ones from the TRIAL_VARs, else the IAREA rectangles.
-        areas = {n: iareas.get(n) for n in ("AID", "AC1", "AC2", "TIMER")
+        areas = {n: iareas.get(n) for n in SIM_AOI_NAMES
                  if n in iareas or f"aoi_{n.lower()}_x" in tvars}
         onset = self._event_time(msgs, "STIM_ONSET")
         end = self._event_time(msgs, "RESPONSE")
@@ -526,7 +550,7 @@ class SimulatedTracker(BaseTracker):
             return l + vx * dt, t + vy * dt, r + vx * dt, b + vy * dt
 
         def aoi_at(x, y, t_ms, margin=0.0):
-            for name in ("AID", "AC1", "AC2", "TIMER"):
+            for name in SIM_AOI_NAMES:
                 if name in areas:
                     l, t, r, b = rect_at(name, t_ms)
                     if l - margin <= x < r + margin and t - margin <= y < b + margin:
@@ -557,9 +581,11 @@ class SimulatedTracker(BaseTracker):
         if onset is not None and end is not None:
             have_aid = "AID" in areas
             aircraft = [n for n in ("AC1", "AC2") if n in areas]
-            choices = aircraft + (["AID"] if have_aid else []) + [None]
-            p_ac = (1.0 - (p_aid if have_aid else 0.0) - .1) / max(1, len(aircraft))
-            weights = [p_ac] * len(aircraft) + ([p_aid] if have_aid else []) + [.1]
+            others = [n for n in areas if n not in aircraft and n != "AID"]   # timer, counter, guide cross
+            choices = aircraft + (["AID"] if have_aid else []) + others + [None]
+            p_ac = (1.0 - (p_aid if have_aid else 0.0) - SIM_OTHER_AOI_WEIGHT * len(others) - .1) / max(1, len(aircraft))
+            weights = ([p_ac] * len(aircraft) + ([p_aid] if have_aid else [])
+                       + [SIM_OTHER_AOI_WEIGHT] * len(others) + [.1])
             last = None
             while t < end + 150 and t < last_ms - 300:
                 kind = "BLINK" if rng.random() < .04 else "SACC"
@@ -628,8 +654,8 @@ class SimulatedTracker(BaseTracker):
     @staticmethod
     def _true_measures(trialid, onset, end, plan, period, tvars, samples):
         out = {"et_trialid": trialid, "onset_ms": onset, "end_ms": end, "block": tvars.get("block", ""),
-               "first_fix_latency_aid_ms": None, "dwell_aid_ms": 0, "dwell_ac1_ms": 0, "dwell_ac2_ms": 0,
-               "dwell_timer_ms": 0, "n_transitions_aid_stim": 0, "n_blinks": 0,
+               "first_fix_latency_aid_ms": None, **{f"dwell_{n.lower()}_ms": 0 for n in SIM_AOI_NAMES},
+               "n_transitions_aid_stim": 0, "n_blinks": 0,
                "pupil_baseline": None, "pupil_mean": None}
         if onset is None or end is None:
             return out
@@ -719,7 +745,7 @@ class PylinkTracker(BaseTracker):
                     raise EyeTrackerError(f"EyeLink at {self.ip} is not connected (isConnected() = "
                                           f"{self.el.isConnected()}).")
             w, h = self.screen_size
-            for cmd in setup_commands(w, h):
+            for cmd in setup_commands(w, h, calibration_area=self.calibration_area()):
                 self.el.sendCommand(cmd)
             self.el.sendMessage(display_coords_message(w, h))
             try:
@@ -754,7 +780,7 @@ class PylinkTracker(BaseTracker):
             if preamble:
                 self.el.sendCommand(f"add_file_preamble_text '{preamble}'")
             w, h = self.screen_size
-            for cmd in setup_commands(w, h):
+            for cmd in setup_commands(w, h, calibration_area=self.calibration_area()):
                 self.el.sendCommand(cmd)
             self.el.sendMessage(display_coords_message(w, h))
 

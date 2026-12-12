@@ -49,12 +49,15 @@ measure of effort.
 - Info blocks use 24 px text (base scale) with wider line spacing and padding;
   the aid banner is 28 px / 48 px bold. Fixation and feedback screens show the
   same radar disc and HUD as the trial screen.
-- **Areas of interest** (`AID`, `AC1`, `AC2`, `TIMER`) are the drawn elements
-  padded by 1° of visual angle (pixels per degree from the screen width and
-  viewing distance). The aircraft AOIs move with their aircraft. Trial geometry
-  (OOP, speeds, TTMS, bearing) is re-drawn until the padded AC1, AC2 and AID
-  AOIs never overlap during the response window; DOMS, conflict status and the
-  aid label are drawn first and kept, so their distributions are unchanged.
+- **Areas of interest** are the drawn elements padded by 1° of visual angle
+  (pixels per degree from the screen width and viewing distance): `AID`, the two
+  aircraft `AC1` and `AC2`, `TIMER` (top left), `PROGRESS` (the trial counter, top
+  right) and `GUIDE` (the whole distance guide cross, left). The aircraft AOIs move
+  with their aircraft. Trial geometry (OOP, speeds, TTMS, bearing) is re-drawn until
+  no two padded AOIs overlap during the response window; DOMS, conflict status and
+  the aid label are drawn first and kept, so their distributions are unchanged.
+  In simulated trials no aircraft came near `TIMER` or `GUIDE`, and about 1 trial in
+  3,000 was re-drawn for `PROGRESS` (default geometry), so these add next to no re-draws.
   Every trial row logs the AOIs at onset (`aoi_<name>_{x,y,w,h,vx,vy}`) and the
   number of re-draws (`aoi_rejections`). `--show-aois` outlines them
   (development only).
@@ -72,7 +75,11 @@ measure of effort.
 - Session: connect at launch (so a connection problem shows before the staircase),
   then nothing until the staircase is over. Part 1 of the first condition starts
   with a screen asking the participant to call the experimenter (only Enter
-  continues), then camera setup + calibration (HV9) + validation. The wait screen
+  continues), then camera setup + calibration (HV9) + validation (target area widened
+  from the EyeLink default 0.88 × 0.83 so the outer targets reach the centre of every
+  fixed AOI while staying at least 1° inside the screen edge:
+  `calibration_area_proportion` / `validation_area_proportion` 0.93 × 0.92 at 1920×1080,
+  53 cm / 60 cm, logged per part). The wait screen
   appears once per launch, before the first set-up, also in single-block and
   single-part runs; never for `CALIBRATION` or with `--eyetracker none`. Every
   later part starts with an operator screen (C = recalibrate). Every part has a drift check before its
@@ -152,7 +159,8 @@ EDF for every main-block part, and none for CALIBRATION (`--expect-pilot` / `--a
 `gaze_measures.py` reads ASC files: convert each EDF on the lab PC with
 `edf2asc -y <file>.edf` (EyeLink Developers Kit or Data Viewer). Measures: first
 fixation latency to the aid, dwell on the aid vs the aircraft (ms and
-proportions, moving AOIs), aid ↔ aircraft transitions, blinks, and mean pupil
+proportions, moving AOIs), dwell on the timer, trial counter and guide cross,
+aid ↔ aircraft transitions, blinks, and mean pupil
 area baseline-corrected to the last 200 ms of the fixation cross.
 
 Screenshots: `python python/capture_atclab_stimulus_screenshots.py --overwrite --show-aois`.

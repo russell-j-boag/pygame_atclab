@@ -155,6 +155,13 @@ class PilotChainTests(unittest.TestCase):
             r["aoi_ac2_x"], r["aoi_ac2_y"] = r["aoi_ac1_x"], r["aoi_ac1_y"]
             r["aoi_ac2_vx"], r["aoi_ac2_vy"] = r["aoi_ac1_vx"], r["aoi_ac1_vy"]
 
+        def aircraft_over_counter(rows):
+            r = rows[65]
+            r["aoi_ac1_x"], r["aoi_ac1_y"] = r["aoi_progress_x"], r["aoi_progress_y"]
+
+        def moved_guide(rows):
+            rows[66]["aoi_guide_x"] = str(float(rows[66]["aoi_guide_x"]) + 1.0)
+
         def message_in_window(rows):
             rows[70]["et_n_msgs_in_window"] = "2"
 
@@ -162,11 +169,14 @@ class PilotChainTests(unittest.TestCase):
                                (wrong_correct, "correct == (response == stimulus)"),
                                (drop_trial, "global_trial contiguous"),
                                (overlapping_aoi, "padded AC1 and AC2 never overlap"),
+                               (aircraft_over_counter, "padded AC1 and PROGRESS never overlap"),
+                               (moved_guide, "GUIDE AOI identical on every trial of a session"),
                                (message_in_window, "one message (STIM_ONSET) inside each response window")):
             run = self.rscript(ROOT / "tests" / "validate_collated_data.R", self.corrupted(mutate),
                                "--allow-dummy-display", "--expect-pilot")
             self.assertEqual(run.returncode, 1, mutate.__name__)
-            self.assertIn(expect, run.stdout, mutate.__name__)
+            failed = [line for line in run.stdout.splitlines() if line.startswith("  FAIL")]
+            self.assertTrue(any(expect in line for line in failed), (mutate.__name__, failed))
 
     def test_validator_rejects_wrong_parts_and_recordings(self):
         def swapped_parts(rows):
@@ -194,6 +204,13 @@ class PilotChainTests(unittest.TestCase):
         def calibration_edf_row(tb):
             tb.append(dict(tb[0], block="CALIBRATION", block_idx="1", part="1"))
 
+        def default_calibration_area(tb):
+            for r in tb:
+                r["calibration_area_proportion"] = r["validation_area_proportion"] = "0.88 0.83"
+
+        def other_validation_area(tb):
+            tb[0]["validation_area_proportion"] = "0.88 0.83"
+
         def late_first_setup(tb):
             tb[0]["calibration_done"], tb[1]["calibration_done"] = "0", "1"
 
@@ -205,6 +222,8 @@ class PilotChainTests(unittest.TestCase):
                 (one_edf_for_two_parts, trials, "FAIL  one EDF per main-block part"),
                 (missing_part_edf, tracker, "FAIL  one tracker row (EDF) for every main-block part"),
                 (calibration_edf_row, tracker, "FAIL  no tracker row (EDF) for CALIBRATION"),
+                (default_calibration_area, tracker, "FAIL  calibration targets reach every fixed AOI centre"),
+                (other_validation_area, tracker, "FAIL  validation area == calibration area"),
                 (late_first_setup, tracker, "FAIL  first tracker set-up")):
             with self.subTest(mutate.__name__):
                 dest = self.corrupted(mutate, name)

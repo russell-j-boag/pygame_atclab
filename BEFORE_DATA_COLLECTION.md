@@ -26,7 +26,8 @@ trials removed per part saves about 15 min at the median (6 parts).
 ## Screen geometry (sets the visual-angle calculations)
 
 These set the pixels-per-degree conversion. That conversion sizes the 1° padding around each
-gaze region (aid banner, aircraft info boxes, timer) and the minimum spacing between regions.
+gaze region (aid banner, aircraft info boxes, timer, trial counter, distance guide cross) and
+the minimum spacing between regions.
 
 | Value | Placeholder | Lab value |
 |---|---|---|
@@ -50,6 +51,19 @@ gaze region (aid banner, aircraft info boxes, timer) and the minimum spacing bet
 - On an EyeLink 1000, 1000 Hz is available for one eye. Binocular recording at 1000 Hz needs
   the 2000 Hz camera upgrade; without it binocular runs at up to 500 Hz. The remote option
   also runs at up to 500 Hz.
+- Validation recommendation (logged, not enforced): average error < 0.5°, maximum < 1.0°.
+- **Calibration area:** the task widens the target area so the outer targets reach the centre of
+  every fixed gaze region (timer and distance guide cross at the left, trial counter at the top
+  right, aid banner at the top), but keeps them at least 1° inside the screen edge:
+  `calibration_area_proportion` and `validation_area_proportion` = 0.93 × 0.92 at 1920×1080 with
+  the 53 cm / 60 cm placeholders (EyeLink default 0.88 × 0.83). **Check on each mount that the
+  tracker holds the pupil and the corneal reflection at the corner targets.** If it cannot, tell
+  the developer before data collection; the area is logged per part in `_EYETRACKING.csv`.
+- **Viewing distance:** SR Research lists a trackable range of 32° × 25° for the desktop mount
+  (±16° × ±12.5° from the centre; 60° × 40° for the tower mount). At the placeholders the outer
+  targets are 22° to the left and right, and even the EyeLink default area reaches 21°. On a
+  53 cm wide screen they come within 16° at about 86 cm or further. Settle the viewing distance
+  with this in mind and pass the measured value to the task.
 - Instruction slide 2 (the first of the two EYE TRACKING slides) says the camera is "below the
   display". That is right for the desktop mount; change the wording if a station uses the tower
   mount.

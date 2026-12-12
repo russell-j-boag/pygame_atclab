@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pygame
 import response_timing as rt
 import atclab as task
-from eyetracker import NullTracker, PylinkTracker, SimulatedTracker
+from eyetracker import NullTracker, PylinkTracker, SIM_AOI_NAMES, SimulatedTracker
 from test_response_timing import FakeTiming
 
 FONT = str(ROOT / "python" / "fonts" / "Roboto-Light.ttf")
@@ -208,6 +208,96 @@ class AOIGeometryTests(unittest.TestCase):
                 self.assertGreater(w, 2 * self.layout.pad_px)
             rej.append(tr.aoi_rejections)
         self.assertLess(statistics.mean(rej), 10)
+
+    def at_geometry(self, w, h, width_cm=53.0, distance_cm=60.0):
+        """The task's AOI layout at another screen geometry; the 1280x720 default is restored afterwards."""
+        def use(w, h, width_cm, distance_cm):
+            task.configure_scaling_from_surface(pygame.Surface((w, h)))
+            task.SCREEN_WIDTH_CM, task.VIEW_DISTANCE_CM = width_cm, distance_cm
+            return task.configure_aoi_layout(*task_fonts())
+        self.addCleanup(use, 1280, 720, task.SCREEN_WIDTH_CM_DEFAULT, task.VIEW_DISTANCE_CM_DEFAULT)
+        return use(w, h, width_cm, distance_cm)
+
+    def test_names(self):
+        self.assertEqual(task.AOI_NAMES, ("AID", "AC1", "AC2", "TIMER", "PROGRESS", "GUIDE"))
+        self.assertEqual(SIM_AOI_NAMES, task.AOI_NAMES)
+        self.assertEqual(len(task.AOI_SEPARATED_PAIRS), 15)
+
+    def test_progress_and_guide_cover_what_is_drawn(self):
+        for w, h in ((1280, 720), (1920, 1080)):
+            with self.subTest(resolution=f"{w}x{h}"):
+                layout = self.at_geometry(w, h)
+                progress = pygame.Rect(task.progress_aoi_rect(layout))
+                for total in (task.PILOT_PART_N_TRIALS, task.PILOT_CALIBRATION_N_TRIALS, task.PART_N_TRIALS,
+                              task.CALIBRATION_N_TRIALS):
+                    for i in range(total):
+                        _, counter = task.hud_rects(layout.hud_font, *task.hud_texts(i, total, 10.0))
+                        self.assertTrue(progress.contains(counter), f"{i + 1}/{total}")
+                # The guide cross where the task draws it: the only thing on the left of the disc.
+                screen = pygame.Surface((w, h))
+                task.draw_task_background(screen, None, routes=False)
+                left = pygame.Rect(0, 0, (w - h) // 2 - 2, h)
+                mask = pygame.mask.from_threshold(screen.subsurface(left), task.GUIDE_COLOR, (1, 1, 1, 255))
+                ink = mask.get_bounding_rects()
+                ink = ink[0].unionall(ink[1:])
+                x, y, gw, gh = task.guide_aoi_rect()
+                self.assertTrue(pygame.Rect(int(x), int(y), int(gw), int(gh)).inflate(2, 2).contains(ink))
+                self.assertGreaterEqual(ink.w, gw - 1)      # and no bigger than the cross
+                self.assertGreaterEqual(ink.h, gh - 1)
+
+    def test_every_pair_is_apart_at_lab_geometries(self):
+        random.seed(5)
+        task.apply_block_settings(next(b for b in task.BLOCKS if b["name"] == "MANUAL"))
+        for geometry in ((1280, 720), (1920, 1080), (1920, 1080, 48.0, 80.0), (1920, 1200, 52.0, 60.0),
+                         (2560, 1440, 60.0, 70.0)):
+            with self.subTest(geometry=geometry):
+                layout = self.at_geometry(*geometry)
+                for _ in range(40):
+                    tr = task.build_atc_trial(
+                        x_dim=task.SCREEN_WIDTH, aspect_ratio=task.SCREEN_HEIGHT / task.SCREEN_WIDTH,
+                        speed_range=(400, 650), ttms_range=(140, 210), mu_low_start=3, mu_high_start=7, doms_sd=.6)
+                    for a, b in itertools.combinations(task.AOI_NAMES, 2):
+                        self.assertFalse(task.moving_rects_overlap(tr.aois[a], tr.aois[b], 0.0, tr.deadline), (a, b))
+                for name, raw in (("PROGRESS", task.progress_aoi_rect(layout)), ("GUIDE", task.guide_aoi_rect())):
+                    x, y, w, h, vx, vy = tr.aois[name]
+                    self.assertEqual((vx, vy), (0.0, 0.0))
+                    for got, want in zip((x, y, w, h), (raw[0] - layout.pad_px, raw[1] - layout.pad_px,
+                                                        raw[2] + 2 * layout.pad_px, raw[3] + 2 * layout.pad_px)):
+                        self.assertAlmostEqual(got, want)
+
+    def test_calibration_targets_reach_fixed_aoi_centres_inside_the_edge_margin(self):
+        """Per axis: the outer targets reach every fixed AOI centre, >= 1 deg inside the edge, and no wider."""
+        for geometry in ((1280, 720), (1920, 1080), (1920, 1080, 53.0, 93.0), (1920, 1080, 48.0, 80.0),
+                         (1920, 1200, 52.0, 60.0), (2560, 1440, 60.0, 60.0)):
+            with self.subTest(geometry=geometry):
+                layout = self.at_geometry(*geometry)
+                area = task.calibration_area_proportion()
+                centres = [(x + w / 2.0, y + h / 2.0) for x, y, w, h in task.static_aoi_rects(layout).values()]
+                for axis, size in enumerate(geometry[:2]):
+                    half, default = size / 2.0, task.CALIBRATION_AREA_DEFAULT[axis]
+                    reaches = lambda p: all(abs(c[axis] - half) <= half * p + 1e-9 for c in centres)
+                    inside = lambda p: half * (1 - p) >= task.CALIBRATION_EDGE_MARGIN_DEG * layout.px_per_deg - 1e-9
+                    p = area[axis]
+                    self.assertGreaterEqual(p, default)
+                    self.assertTrue(inside(p) or p == default)
+                    self.assertTrue(reaches(p) or not inside(round(p + .01, 2)))
+                    less = round(p - .01, 2)
+                    self.assertTrue(less < default or not reaches(less))
+        self.at_geometry(1920, 1080)                     # the lab placeholder
+        self.assertEqual(task.calibration_area_proportion(), (0.93, 0.92))
+        with patch.object(task, "AOI_LAYOUT", None):
+            self.assertEqual(task.calibration_area_proportion(), (0.88, 0.83))
+
+    def test_aircraft_reaching_the_counter_or_guide_cross_is_redrawn(self):
+        random.seed(6)
+        tr = task.build_atc_trial(x_dim=task.SCREEN_WIDTH, aspect_ratio=task.SCREEN_HEIGHT / task.SCREEN_WIDTH,
+                                  speed_range=(400, 650), ttms_range=(140, 210), mu_low_start=3, mu_high_start=7,
+                                  doms_sd=.6)
+        for name in ("PROGRESS", "GUIDE", "TIMER"):
+            x, y, w, h = tr.aois[name][:4]
+            # 30 px below the region, rising 5 px/s: it arrives 6 s after onset.
+            rising = dict(tr.aois, AC1=(x, y + h + 30, 100.0, 60.0, 0.0, -5.0))
+            self.assertFalse(task.aois_separated(rising, 10.0), name)
 
     def test_constraint_keeps_doms_and_status_distribution(self):
         # DOMS / conflict status are drawn before the geometry: same RNG stream, same values.

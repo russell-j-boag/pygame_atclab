@@ -450,7 +450,7 @@ if (check(file.exists(tb_path), "data_eye_tracking_tracker_blocks.csv exists")) 
 }
 
 # ---------------------------------------------------------------------------
-section("Screen geometry and AOIs (padded; AC1 / AC2 / AID never overlap during the response window)")
+section("Screen geometry and AOIs (padded; no two overlap during the response window)")
 ppd <- d$screen_width_px / d$screen_width_cm * 2 * d$view_distance_cm * tan(pi / 360)
 check_rows(abs(d$px_per_deg - ppd) < 1e-3, "px_per_deg == width_px / width_cm * 2 * distance * tan(0.5 deg)", d)
 check_rows(d$aoi_pad_deg == design$aoi_pad_deg & abs(d$aoi_pad_px - d$aoi_pad_deg * d$px_per_deg) < 1e-3,
@@ -475,11 +475,13 @@ all_aoi <- lapply(setNames(design$aoi_names, design$aoi_names), aoi)
 check_rows(Reduce(`&`, lapply(all_aoi, function(a) is.finite(a$x) & is.finite(a$y) & a$w > 0 & a$h > 0 &
                                      is.finite(a$vx) & is.finite(a$vy))),
            "every AOI has a finite rect and velocity", d)
-check_rows(all_aoi$AID$vx == 0 & all_aoi$AID$vy == 0 & all_aoi$TIMER$vx == 0 & all_aoi$TIMER$vy == 0,
-           "AID and TIMER AOIs are static", d)
-aid_const <- d %>% group_by(participant_id) %>%
-  summarise(n = n_distinct(paste(aoi_aid_x, aoi_aid_y, aoi_aid_w, aoi_aid_h)), .groups = "drop")
-check(all(aid_const$n == 1L), "AID AOI identical on every trial of a session")
+static_aoi <- setdiff(design$aoi_names, c("AC1", "AC2"))
+for (name in static_aoi) {
+  a <- all_aoi[[name]]
+  check_rows(a$vx == 0 & a$vy == 0, sprintf("%s AOI is static", name), d)
+  n_rects <- tapply(paste(a$x, a$y, a$w, a$h), d$participant_id, n_distinct)
+  check(all(n_rects == 1L), sprintf("%s AOI identical on every trial of a session", name))
+}
 check_rows((all_aoi$AC1$vx^2 + all_aoi$AC1$vy^2) > 0 & (all_aoi$AC2$vx^2 + all_aoi$AC2$vy^2) > 0,
            "aircraft AOIs move", d)
 # Exact test for two linearly moving rects over [0, deadline]; CSV values are
@@ -504,6 +506,41 @@ pairs <- if (is.matrix(pairs)) lapply(seq_len(nrow(pairs)), function(i) pairs[i,
 for (pair in pairs) {
   ov <- moving_overlap(all_aoi[[pair[1]]], all_aoi[[pair[2]]], d$deadline_s)
   check_rows(!ov, sprintf("padded %s and %s never overlap in [0, deadline]", pair[1], pair[2]), d)
+}
+
+# EyeLink calibration / validation targets (atclab.calibration_area_proportion): per axis, the smallest area
+# (to 0.01) whose outer targets reach the centre of every fixed AOI, capped (rounding down) to stay 1 deg
+# inside the screen edge, and never below the EyeLink default 0.88 x 0.83.
+if (exists("tb") && nrow(tb)) {
+  if (check(all(c("calibration_area_proportion", "validation_area_proportion") %in% names(tb)),
+            "calibration / validation area logged in the tracker rows")) {
+    reach <- function(pos, size, screen) {
+      Reduce(pmax, lapply(all_aoi[static_aoi], function(a) abs(a[[pos]] + a[[size]] / 2 - d[[screen]] / 2)))
+    }
+    content <- d %>% mutate(reach_x = reach("x", "w", "screen_width_px"), reach_y = reach("y", "h", "screen_height_px")) %>%
+      group_by(participant_id, run_timestamp) %>%
+      summarise(half_x = first(screen_width_px) / 2, half_y = first(screen_height_px) / 2, ppd = first(px_per_deg),
+                reach_x = max(reach_x), reach_y = max(reach_y), .groups = "drop")
+    expected_area <- function(reach, half, ppd, default) {
+      need <- ceiling(round(reach / half * 100, 6)) / 100
+      cap <- floor(round((half - ppd) / half * 100, 6)) / 100
+      pmax(default, pmin(need, cap))
+    }
+    cal <- tb %>% filter(et_mode != "none") %>%
+      distinct(participant_id, run_timestamp, calibration_area_proportion, validation_area_proportion) %>%
+      inner_join(content, by = c("participant_id", "run_timestamp")) %>%
+      mutate(expected = sprintf("%.2f %.2f", expected_area(reach_x, half_x, ppd, 0.88),
+                                expected_area(reach_y, half_y, ppd, 0.83)))
+    if (nrow(cal)) {
+      check(all(same(cal$validation_area_proportion, cal$calibration_area_proportion)),
+            "validation area == calibration area")
+      ok <- !is.na(cal$calibration_area_proportion) & cal$calibration_area_proportion == cal$expected
+      check(all(ok), "calibration targets reach every fixed AOI centre, at least 1 deg inside the screen edge",
+            sprintf("participant %d %s: area %s, expected %s", cal$participant_id, cal$run_timestamp,
+                    cal$calibration_area_proportion, cal$expected)[!ok])
+      info("calibration / validation area (x y): %s", paste(unique(cal$calibration_area_proportion), collapse = ", "))
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@
 Input
   * data_eye_tracking.csv (collate_data.R): one row per trial with et_trialid,
     edf_file and the padded AOIs at stimulus onset (aoi_<name>_{x,y,w,h,vx,vy},
-    px and px/s; AID and TIMER static, AC1/AC2 move with their aircraft).
+    px and px/s; AC1/AC2 move with their aircraft, the others are static).
     CALIBRATION is not eye-tracked: its rows (et_mode none, no EDF) are skipped,
     as are rows from dummy / none sessions.
   * One ASC file per recorded part (each main block has N_PARTS parts, each with
@@ -22,7 +22,8 @@ recorded eye (the right eye when both were recorded).
 Per trial (response window = [STIM_ONSET, RESPONSE or TIMEOUT), tracker ms):
   first_fix_latency_aid_ms  start of the first fixation on AID in the window - onset
                             (a fixation that began before onset counts from onset)
-  dwell_<aoi>_ms            fixation time in the window on AID, AC1, AC2, TIMER;
+  dwell_<aoi>_ms            fixation time in the window on AID, AC1, AC2, TIMER,
+                            PROGRESS (trial counter) and GUIDE (distance guide cross);
                             dwell_stim_ms = AC1 + AC2; prop_* = dwell / window length
   n_transitions_aid_stim    switches between AID and the aircraft (AC1/AC2) over the
                             window's fixation sequence (other fixations are skipped)
@@ -32,7 +33,7 @@ Per trial (response window = [STIM_ONSET, RESPONSE or TIMEOUT), tracker ms):
                             pupil_bc = pupil_mean - pupil_baseline (pupil area units)
 A fixation is assigned to the AOI containing its average position at its
 midpoint ((start + end) / 2), with the aircraft AOIs moved to that time
-(order AID, AC1, AC2, TIMER). Fixation intervals are [start, start + duration).
+(the padded AOIs never overlap). Fixation intervals are [start, start + duration).
 
 Checks: the ASC onset (STIM_ONSET message - offset) must match the CSV's
 et_onset_tracker_ms (per-trial clock pair) within 1 ms. --compare-truth compares
@@ -53,7 +54,7 @@ import sys
 from typing import Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
-AOI_ORDER = ("AID", "AC1", "AC2", "TIMER")
+AOI_ORDER = ("AID", "AC1", "AC2", "TIMER", "PROGRESS", "GUIDE")
 BASELINE_MS = 200.0
 ONSET_TOL_MS = 1.0   # + half the clock-pair gap + 0.1 ms drift allowance, per trial
 OUT_FIELDS = (
@@ -61,11 +62,12 @@ OUT_FIELDS = (
     "et_trialid", "edf_file",
     "onset_ms", "end_ms", "window_ms", "onset_vs_clock_pair_ms",
     "first_fix_latency_aid_ms", "dwell_aid_ms", "dwell_ac1_ms", "dwell_ac2_ms", "dwell_stim_ms", "dwell_timer_ms",
-    "prop_aid", "prop_stim", "n_fixations", "n_transitions_aid_stim", "n_blinks",
+    "dwell_progress_ms", "dwell_guide_ms", "prop_aid", "prop_stim", "prop_timer", "prop_progress", "prop_guide",
+    "n_fixations", "n_transitions_aid_stim", "n_blinks",
     "pupil_baseline", "pupil_mean", "pupil_bc", "prop_missing_samples",
 )
 TRUTH_FIELDS = ("first_fix_latency_aid_ms", "dwell_aid_ms", "dwell_ac1_ms", "dwell_ac2_ms", "dwell_timer_ms",
-                "n_transitions_aid_stim", "n_blinks", "pupil_baseline", "pupil_mean")
+                "dwell_progress_ms", "dwell_guide_ms", "n_transitions_aid_stim", "n_blinks", "pupil_baseline", "pupil_mean")
 
 _MSG = re.compile(r"^MSG\s+(\d+)\s+(.*)$")
 _OFFSET = re.compile(r"^(-?\d+)\s+(\S+)(.*)$")
@@ -218,8 +220,10 @@ def trial_measures(tr: Trial, row: Dict[str, str]) -> Dict[str, object]:
         window_ms=win, onset_vs_clock_pair_ms="" if clock is None else round(onset - clock, 4),
         first_fix_latency_aid_ms="" if first_aid is None else first_aid,
         dwell_aid_ms=dwell["AID"], dwell_ac1_ms=dwell["AC1"], dwell_ac2_ms=dwell["AC2"], dwell_stim_ms=stim,
-        dwell_timer_ms=dwell["TIMER"], prop_aid=round(dwell["AID"] / win, 6) if win else "",
+        dwell_timer_ms=dwell["TIMER"], dwell_progress_ms=dwell["PROGRESS"], dwell_guide_ms=dwell["GUIDE"],
         prop_stim=round(stim / win, 6) if win else "",
+        **{f"prop_{n.lower()}": round(dwell[n] / win, 6) if win else ""
+           for n in ("AID", "TIMER", "PROGRESS", "GUIDE")},
         n_fixations=n_fix, n_transitions_aid_stim=max(0, len(seq) - 1), n_blinks=n_blinks,
         pupil_baseline="" if pb is None else pb, pupil_mean="" if pm is None else pm,
         pupil_bc="" if (pb is None or pm is None) else pm - pb,

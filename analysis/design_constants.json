@@ -11,21 +11,71 @@
     "AID",
     "AC1",
     "AC2",
-    "TIMER"
+    "TIMER",
+    "PROGRESS",
+    "GUIDE"
   ],
   "aoi_pad_deg": 1.0,
   "aoi_separated_pairs": [
+    [
+      "AID",
+      "AC1"
+    ],
+    [
+      "AID",
+      "AC2"
+    ],
+    [
+      "AID",
+      "TIMER"
+    ],
+    [
+      "AID",
+      "PROGRESS"
+    ],
+    [
+      "AID",
+      "GUIDE"
+    ],
     [
       "AC1",
       "AC2"
     ],
     [
       "AC1",
-      "AID"
+      "TIMER"
+    ],
+    [
+      "AC1",
+      "PROGRESS"
+    ],
+    [
+      "AC1",
+      "GUIDE"
     ],
     [
       "AC2",
-      "AID"
+      "TIMER"
+    ],
+    [
+      "AC2",
+      "PROGRESS"
+    ],
+    [
+      "AC2",
+      "GUIDE"
+    ],
+    [
+      "TIMER",
+      "PROGRESS"
+    ],
+    [
+      "TIMER",
+      "GUIDE"
+    ],
+    [
+      "PROGRESS",
+      "GUIDE"
     ]
   ],
   "calibration_block": "CALIBRATION",

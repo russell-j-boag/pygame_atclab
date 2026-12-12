@@ -65,7 +65,7 @@ def design_constants() -> dict:
         responses=["conflict", "nonconflict"],
         aoi_names=list(task.AOI_NAMES),
         aoi_pad_deg=task.AOI_PAD_DEG,
-        aoi_separated_pairs=[["AC1", "AC2"], ["AC1", "AID"], ["AC2", "AID"]],
+        aoi_separated_pairs=[list(pair) for pair in task.AOI_SEPARATED_PAIRS],
         eyetracker_modes=list(task.ET_MODES),
         edf_transfer_ok={"eyelink": "ok", "simulated": "simulated_asc", "dummy": "dummy_no_file"},
     )

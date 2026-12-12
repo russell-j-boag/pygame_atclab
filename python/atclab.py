@@ -9,7 +9,7 @@ import glob
 import itertools
 from datetime import datetime, timezone
 from response_timing import AUDIT_FIELDS, FlashResponses, PsychtoolboxKeyboard, TimingError
-from eyetracker import (ET_BLOCK_FIELDS, ET_MODES, ET_TRIAL_FIELDS, EyeTrackerError, NullTracker,
+from eyetracker import (CALIBRATION_AREA_DEFAULT, ET_BLOCK_FIELDS, ET_MODES, ET_TRIAL_FIELDS, EyeTrackerError, NullTracker,
                         RECOMMENDED_AVG_ERR_DEG, RECOMMENDED_MAX_ERR_DEG, edf_host_name, make_tracker,
                         pixels_per_degree)
 from display_timing import (DISPLAY_CHECK_FIELDS, DISPLAY_TRIAL_FIELDS, DisplayInfo, DisplayTimingError,
@@ -349,8 +349,16 @@ VIEW_DISTANCE_CM_DEFAULT = 60.0
 SCREEN_WIDTH_CM = SCREEN_WIDTH_CM_DEFAULT
 VIEW_DISTANCE_CM = VIEW_DISTANCE_CM_DEFAULT
 AOI_PAD_DEG = 1.0
-AOI_NAMES = ("AID", "AC1", "AC2", "TIMER")
+# The aid banner, the two aircraft (moving), the countdown (top left), the trial counter
+# (top right) and the distance guide cross (left). Padded AOIs never overlap in the
+# response window: the geometry is re-drawn until every pair is apart.
+AOI_NAMES = ("AID", "AC1", "AC2", "TIMER", "PROGRESS", "GUIDE")
+AOI_SEPARATED_PAIRS = tuple(itertools.combinations(AOI_NAMES, 2))
 AOI_MAX_GEOMETRY_ATTEMPTS = 5000
+# EyeLink calibration / validation targets: widened at launch from the EyeLink default so they
+# reach the centre of every fixed AOI, but kept this far inside the screen edge, where a desktop
+# mount loses the eye (one bad target degrades the whole calibration). See calibration_area_proportion().
+CALIBRATION_EDGE_MARGIN_DEG = 1.0
 SHOW_AOIS = False              # --show-aois (development only): draw the padded AOIs
 
 # ---------------- Masked aid banner (for MANUAL blocks) ------------------
@@ -1467,9 +1475,9 @@ def build_atc_trial(
 
     Gaze-friendly constraint: with an AOI layout (aoi_layout or the module
     AOI_LAYOUT set by ATCLabApp), the trial geometry (OOP, speeds, TTMS,
-    bearing) is re-drawn until the padded AC1, AC2 and AID AOIs do not overlap
-    at any time in the response window [0, deadline]. DOMS, conflict status and
-    the aid label are drawn first and kept, so their distributions (and the
+    bearing) is re-drawn until no two padded AOIs overlap at any time in the
+    response window [0, deadline] (AOI_SEPARATED_PAIRS). DOMS, conflict status
+    and the aid label are drawn first and kept, so their distributions (and the
     staircase) are unchanged; the number of re-draws is logged (aoi_rejections).
     """
     y_dim = x_dim * aspect_ratio
@@ -2212,6 +2220,54 @@ def timer_aoi_rect(layout: AOILayout) -> tuple:
     return tuple(timer_rect)
 
 
+def progress_aoi_rect(layout: AOILayout) -> tuple:
+    """Unpadded PROGRESS AOI: the trial counter at its widest, for the longest part (same every trial)."""
+    n = max(CALIBRATION_N_TRIALS, PART_N_TRIALS)
+    _, header_rect = hud_rects(layout.hud_font, f"Trial {n}/{n}", "")
+    return tuple(header_rect)
+
+
+def guide_cross_center(guide_min_sep: float) -> tuple:
+    """Centre of the distance guide cross (left edge, mid-height), whole px."""
+    return int(GUIDE_MARGIN + guide_min_sep), SCREEN_HEIGHT // 2
+
+
+def guide_aoi_rect() -> tuple:
+    """Unpadded GUIDE AOI: the whole guide cross, 10 nm wide x 20 nm tall."""
+    sep = DOMS_THRESHOLD_NM * GEOM_SCALE
+    cx, cy = guide_cross_center(sep)
+    return (cx - sep, cy - 2 * sep, 2 * sep, 4 * sep)
+
+
+def static_aoi_rects(layout: AOILayout) -> Dict[str, tuple]:
+    """Unpadded AOIs that never move: {name: (x, y, w, h)}."""
+    return {"AID": aid_aoi_rect(layout), "TIMER": timer_aoi_rect(layout),
+            "PROGRESS": progress_aoi_rect(layout), "GUIDE": guide_aoi_rect()}
+
+
+def calibration_area_proportion(layout: Optional[AOILayout] = None) -> tuple:
+    """(x, y) for the EyeLink calibration_area_proportion / validation_area_proportion.
+
+    Per axis, the smallest multiple of 0.01 whose outer targets, centred on the screen, reach
+    the centre of every fixed AOI, capped (to 0.01, rounding down) so they stay
+    CALIBRATION_EDGE_MARGIN_DEG inside the screen edge, and never below the EyeLink default.
+    The aircraft fly inside this area. Without an AOI layout: the EyeLink default.
+    """
+    layout = AOI_LAYOUT if layout is None else layout
+    if layout is None:
+        return CALIBRATION_AREA_DEFAULT
+    rects = static_aoi_rects(layout).values()
+    margin = CALIBRATION_EDGE_MARGIN_DEG * layout.px_per_deg
+    area = []
+    for axis, size in enumerate((SCREEN_WIDTH, SCREEN_HEIGHT)):
+        half = size / 2.0
+        reach = max(abs(r[axis] + r[axis + 2] / 2.0 - half) for r in rects)
+        need = math.ceil(round(reach / half * 100.0, 6)) / 100.0
+        cap = math.floor(round((half - margin) / half * 100.0, 6)) / 100.0
+        area.append(max(CALIBRATION_AREA_DEFAULT[axis], min(need, cap)))
+    return tuple(area)
+
+
 def aircraft_aoi_rect(x: float, y: float, box_size, offset: float) -> tuple:
     """Unpadded aircraft AOI: aircraft symbol + leader line + data block (data block up-right)."""
     r = float(CIRCLE_RADIUS)
@@ -2224,8 +2280,8 @@ def aircraft_aoi_rect(x: float, y: float, box_size, offset: float) -> tuple:
 def compute_trial_aois(trial, layout: Optional[AOILayout] = None) -> Optional[Dict[str, tuple]]:
     """Padded AOIs at stimulus onset: {name: (x, y, w, h, vx, vy)}, px and px/s.
 
-    AID and TIMER are static; AC1/AC2 move with their aircraft, so the AOI at
-    time t after onset is (x + vx*t, y + vy*t, w, h).
+    AID, TIMER, PROGRESS and GUIDE are static; AC1/AC2 move with their aircraft,
+    so the AOI at time t after onset is (x + vx*t, y + vy*t, w, h).
     """
     layout = AOI_LAYOUT if layout is None else layout
     if layout is None:
@@ -2233,15 +2289,13 @@ def compute_trial_aois(trial, layout: Optional[AOILayout] = None) -> Optional[Di
     pad = float(layout.pad_px)
     offset = info_box_offset()
     sp1, sp2 = speed_labels(trial)
-    out = {}
-    out["AID"] = _pad(aid_aoi_rect(layout), pad) + (0.0, 0.0)
+    out = {name: _pad(rect, pad) + (0.0, 0.0) for name, rect in static_aoi_rects(layout).items()}
     for name, x, y, vx, vy, cs, sp in (
         ("AC1", trial.pos1_start_x, trial.pos1_start_y, trial.vel1_x, trial.vel1_y, trial.callsign1, sp1),
         ("AC2", trial.pos2_start_x, trial.pos2_start_y, trial.vel2_x, trial.vel2_y, trial.callsign2, sp2),
     ):
         rect, _ = info_box_layout(layout.info_font, info_box_lines(cs, sp), (0, 0))
         out[name] = _pad(aircraft_aoi_rect(float(x), float(y), rect.size, offset), pad) + (float(vx), float(vy))
-    out["TIMER"] = _pad(timer_aoi_rect(layout), pad) + (0.0, 0.0)
     return out
 
 
@@ -2267,9 +2321,8 @@ def moving_rects_overlap(a, b, t0: float, t1: float) -> bool:
 
 
 def aois_separated(aois: Dict[str, tuple], deadline: float) -> bool:
-    """Padded AC1, AC2 and AID never overlap during the response window [0, deadline]."""
-    pairs = (("AC1", "AC2"), ("AC1", "AID"), ("AC2", "AID"))
-    return not any(moving_rects_overlap(aois[p], aois[q], 0.0, float(deadline)) for p, q in pairs)
+    """No two padded AOIs overlap at any time in the response window [0, deadline]."""
+    return not any(moving_rects_overlap(aois[p], aois[q], 0.0, float(deadline)) for p, q in AOI_SEPARATED_PAIRS)
 
 
 def aoi_result_fields(trial) -> Dict[str, Any]:
@@ -2317,8 +2370,7 @@ def draw_task_background(screen, trial: Optional[TrialSpec] = None, *, routes: b
     if border_color is not None:
         pygame.draw.rect(screen, border_color, screen.get_rect(), max(1, ui(8)))
     guide_min_sep = trial.guide_min_sep if trial is not None else DOMS_THRESHOLD_NM * GEOM_SCALE
-    guide_x = int(GUIDE_MARGIN + guide_min_sep)
-    guide_y = SCREEN_HEIGHT // 2
+    guide_x, guide_y = guide_cross_center(guide_min_sep)
     draw_guide_cross(screen, guide_x, guide_y, guide_min_sep)
     return guide_x, guide_y
 
@@ -5135,7 +5187,8 @@ class ATCLabApp:
 
     def _et_geometry(self) -> Dict[str, Any]:
         return {"screen_width_cm": SCREEN_WIDTH_CM, "view_distance_cm": VIEW_DISTANCE_CM,
-                "px_per_deg": round(current_px_per_deg(), 4)}
+                "px_per_deg": round(current_px_per_deg(), 4),
+                "calibration_area_proportion": calibration_area_proportion()}
 
     def _et_open_session(self):
         """Connect (fails loudly for eyelink), send the setup commands, set up calibration graphics."""

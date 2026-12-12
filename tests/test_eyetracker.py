@@ -82,6 +82,18 @@ class HelperTests(unittest.TestCase):
         self.assertIn("sample_rate 1000", cmds)
         self.assertIn("calibration_type = HV9", cmds)
         self.assertTrue(any(c.startswith("file_sample_data") and "AREA" in c for c in cmds))
+        # EyeLink's default target area unless the task widens it; logged in the part rows.
+        self.assertIn("calibration_area_proportion = 0.88 0.83", cmds)
+        self.assertIn("validation_area_proportion = 0.88 0.83", cmds)
+        tr = et.make_tracker("simulated", write_asc=False)
+        tr.open_session((1920, 1080), {"px_per_deg": 37.9, "calibration_area_proportion": (0.93, 0.92)})
+        self.assertIn("calibration_area_proportion = 0.93 0.92", tr.commands)
+        self.assertIn("validation_area_proportion = 0.93 0.92", tr.commands)
+        fields = tr.session_fields()
+        self.assertEqual((fields["calibration_area_proportion"], fields["validation_area_proportion"]),
+                         ("0.93 0.92", "0.93 0.92"))
+        self.assertLessEqual({"calibration_area_proportion", "validation_area_proportion"}, set(et.ET_BLOCK_FIELDS))
+        self.assertEqual(et.NullTracker().session_fields()["calibration_area_proportion"], "")
 
     def test_make_tracker_modes(self):
         self.assertIsInstance(et.make_tracker("none"), et.NullTracker)

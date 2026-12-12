@@ -695,8 +695,8 @@ def check_placement(truth, rows, tracker):
 
 
 GAZE_TRUTH_FIELDS = ("participant_id", "et_trialid", "block", "onset_ms", "end_ms", "first_fix_latency_aid_ms",
-                     "dwell_aid_ms", "dwell_ac1_ms", "dwell_ac2_ms", "dwell_timer_ms", "n_transitions_aid_stim",
-                     "n_blinks", "pupil_baseline", "pupil_mean")
+                     "dwell_aid_ms", "dwell_ac1_ms", "dwell_ac2_ms", "dwell_timer_ms", "dwell_progress_ms",
+                     "dwell_guide_ms", "n_transitions_aid_stim", "n_blinks", "pupil_baseline", "pupil_mean")
 
 
 def _run(cmd, cwd=ROOT, timeout=1800):

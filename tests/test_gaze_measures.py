@@ -17,7 +17,8 @@ import gaze_measures as gm
 import eyetracker as et
 
 AOIS = {"aid": (500, 20, 280, 120, 0, 0), "ac1": (100, 300, 200, 150, 10, 0),
-        "ac2": (900, 400, 200, 150, 0, 0), "timer": (0, 0, 100, 60, 0, 0)}
+        "ac2": (900, 400, 200, 150, 0, 0), "timer": (0, 0, 100, 60, 0, 0),
+        "progress": (1100, 0, 180, 80, 0, 0), "guide": (0, 250, 90, 210, 0, 0)}
 
 
 def aoi_row(**extra):
@@ -66,6 +67,19 @@ class HandBuiltTests(unittest.TestCase):
         self.assertEqual((m["pupil_baseline"], m["pupil_mean"], m["pupil_bc"]), (900.0, 1000.0, 100.0))
         self.assertAlmostEqual(m["prop_missing_samples"], .05)
         self.assertAlmostEqual(m["onset_vs_clock_pair_ms"], -0.3)
+
+    def test_counter_and_guide_cross(self):
+        # The first aid fixation moved to the trial counter, the AC1 fixation to the guide cross.
+        text = (hand_asc().replace("EFIX R   2150\t2449\t300\t  640.0\t  80.0", "EFIX R   2150\t2449\t300\t  1190.0\t  30.0")
+                .replace("EFIX R   2500\t2899\t400\t  200.0", "EFIX R   2500\t2899\t400\t  50.0"))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "x.asc"
+            p.write_text(text)
+            m = gm.trial_measures(gm.parse_asc(p)["T1"], aoi_row())
+        self.assertEqual((m["dwell_progress_ms"], m["dwell_guide_ms"], m["dwell_aid_ms"], m["dwell_ac1_ms"]),
+                         (300.0, 400.0, 300.0, 0.0))
+        self.assertEqual((m["prop_progress"], m["prop_guide"], m["prop_timer"]), (.15, .2, .25))
+        self.assertEqual(m["n_transitions_aid_stim"], 1)      # AC2 -> aid; counter and guide cross are skipped
 
     def test_moving_aoi_is_used(self):
         # At 10 px/s AC1 has moved ~7 px by the fixation midpoint (0.7 s after onset): x = 104 is
