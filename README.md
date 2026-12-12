@@ -1,9 +1,9 @@
 # pygame_eye_tracking
 
-ATC conflict-detection task (Pygame) with **EyeLink eye tracking** throughout.
-Participants judge whether two aircraft will lose separation (CONFLICT /
+ATC conflict-detection task (Pygame) with **EyeLink eye tracking** in the main
+blocks. Participants judge whether two aircraft will lose separation (CONFLICT /
 NON-CONF), alone or with an automated decision aid of 95% or 65% accuracy (the
-original `pygame_atclab` design), in shorter 200-trial blocks. The display is
+original `pygame_atclab` design), in 400-trial blocks with a break halfway. The display is
 adapted for gaze measurement: a larger aid banner and larger, more widely spaced
 aircraft info blocks; trial geometry that keeps the padded gaze regions apart;
 and a greyscale, constant-luminance palette so that pupil size can be used as a
@@ -11,22 +11,35 @@ measure of effort.
 
 ## Design
 
-| Block | Trials | Aid |
-|---|---|---|
-| `CALIBRATION` | 300 | none (staircase to 80% accuracy) |
-| `MANUAL` | 200 | none (aid banner masked `########`) |
-| `AUTOMATION1` | 200 | 95% accurate |
-| `AUTOMATION2` | 200 | 65% accurate |
+| Block | Trials | Aid | Eye tracking |
+|---|---|---|---|
+| `CALIBRATION` | 300 | none (staircase to 80% accuracy) | no |
+| `MANUAL` | 400 (2 parts × 200) | none (aid banner masked `########`) | yes |
+| `AUTOMATION1` | 400 (2 parts × 200) | 95% accurate | yes |
+| `AUTOMATION2` | 400 (2 parts × 200) | 65% accurate | yes |
 
 - `CALIBRATION` always comes first; its DOMS summary sets trial difficulty for
-  the three main blocks.
+  the three main blocks. It is **not eye-tracked**: participants do the
+  instructions and the staircase without the chin rest, then move to it for the
+  first tracker set-up, at part 1 of the first condition.
+- **Parts:** each condition runs as two consecutive 200-trial parts with a BREAK
+  screen between them. The block instructions come once, before part 1; the
+  end-of-block screen, sliders and trust questionnaire come once, after part 2.
+  The on-screen counter counts within the part ("Trial 37/200"). Another split is a
+  one-line change (`N_PARTS`, `PART_N_TRIALS` in `python/atclab.py`), followed by
+  `python analysis/export_design_tables.py`; the wording of the BREAK screen and of
+  the second eye-tracking slide assumes two parts.
+- **Open issue, session length:** the estimate is about 98 min at the median before
+  breaks, which does not fit a 90-minute slot (see `BEFORE_DATA_COLLECTION.md`).
 - The main blocks follow the original allocation, as a 12-row
   `COUNTERBALANCE_TABLE`: participant 1 gets MANUAL, AUTOMATION1, AUTOMATION2,
   cycling through the 6 orders; the keys flip every 6 participants (7–12 use
-  J = CONFLICT). Participant `p` uses row `((p - 1) % 12) + 1`.
-- **Exact-count schedules** (`build_block_schedule`): 100 conflict and 100
-  non-conflict trials per block; aid errors exact within each conflict status
-  (AUTOMATION1 5 + 5 wrong, AUTOMATION2 35 + 35), then shuffled.
+  J = CONFLICT). Participant `p` uses row `((p - 1) % 12) + 1`. Orders and keys
+  apply to conditions; a condition's parts always run back to back.
+- **Exact-count schedules** (`build_block_schedule`), drawn separately for each
+  part: 100 conflict and 100 non-conflict trials per part; aid errors exact within
+  each conflict status (AUTOMATION1 5 + 5 wrong, AUTOMATION2 35 + 35), then
+  shuffled. Counts are therefore exact per condition too.
 - Post-block sliders after every block (manual items after CALIBRATION and
   MANUAL, aid items after the aid blocks); the trust questionnaire after each
   aid block.
@@ -55,16 +68,20 @@ measure of effort.
 
 - `--eyetracker eyelink` (default; fails loudly if the Host PC cannot be
   reached), `dummy` (pylink's dummy mode), `simulated` (no pylink; Mac pilots and
-  tests; writes a synthetic `.asc` per block) or `none`.
-- Session: connect, camera setup + calibration (HV9) + validation before the
-  first block, then an operator screen (C = recalibrate) and a drift check before
-  each later block. One EDF per block (Host PC name: block letter + launch time
-  in base 36), transferred at the end of the block to
-  `output/results_..._bNN_<BLOCK>.edf`.
+  tests; writes a synthetic `.asc` per part) or `none`.
+- Session: connect at launch (so a connection problem shows before the staircase),
+  then nothing until the staircase is over. Part 1 of the first condition starts
+  with camera setup + calibration (HV9) + validation; every later part starts with
+  an operator screen (C = recalibrate). Every part has a drift check before its
+  first trial. `CALIBRATION` has no EDF and no tracker set-up; its rows have
+  `et_mode = none` and the other eye-tracking columns blank.
+- One EDF per part (Host PC name: a letter counting the EDFs of the launch + launch
+  time in base 36, 8 characters), transferred at the end of the part to
+  `output/results_..._bNN_<BLOCK>_P<part>.edf`.
 - Per trial: `TRIALID`, recording starts before the fixation cross (100 ms
   pre-roll), `FIXATION_ONSET`, `STIM_ONSET` at the first response-eligible flip
   (`"<offset_ms> STIM_ONSET"`), `RESPONSE` / `TIMEOUT` with their own offsets,
-  `FEEDBACK_ONSET`, `!V IAREA RECTANGLE` and `!V TRIAL_VAR` (block, condition,
+  `FEEDBACK_ONSET`, `!V IAREA RECTANGLE` and `!V TRIAL_VAR` (block, part, condition,
   reliability, aid label, aid correct, response, RT, exact AOIs), `TRIAL_RESULT`,
   recording stops after feedback. A GetSecs ↔ tracker-time pair per trial gives
   `et_onset_tracker_ms`.
@@ -80,8 +97,13 @@ source("0-helpers.R")
 run_instructions()                       # instruction slides (incl. eye-tracking slides)
 run_atclab(screen_width_cm = 53, view_distance_cm = 60)   # full session with the EyeLink
 run_atclab(pilot = TRUE, eyetracker = "simulated", allow_no_vsync = TRUE)  # Mac pilot
-run_atclab(block = "AUTOMATION1")        # single block (uses the latest saved calibration)
+run_atclab(block = "AUTOMATION1")        # one condition, both parts (uses the latest saved calibration)
+run_atclab(block = "AUTOMATION1", part = 2)  # only its second part, e.g. to resume after a crash
 ```
+
+`part` (`--part`) needs a main block. A part run on its own starts with the block
+instructions and its own tracker set-up; the end-of-block questions follow only if
+it is the last part. `run_atclab(block = "CALIBRATION")` never touches the tracker.
 
 Run `0-setup_pygame.R` once to create `r-pygame` (it also installs
 `sr-research-pylink==2.2.596.0`). **Measure the screen width and viewing
@@ -90,12 +112,18 @@ distance** in the lab: the defaults are placeholders (see
 
 ## Outputs (`output/`)
 
-Per block: `results_pXXX_<timestamp>_bNN_<BLOCK>.csv` (trials), the EDF (or
-simulated `.asc`), `..._CALIBRATION_DOMS_SUMMARY.csv` and the post-block files.
-Per launch: `..._EYETRACKING.csv` (one row per block: EDF names and transfer
+Per part of a main block: `results_pXXX_<timestamp>_bNN_<BLOCK>_P<part>.csv`
+(trials) and the EDF (or simulated `.asc`) of the same name. `bNN` is the block's
+position, the same for both parts. Staircase: `..._b01_CALIBRATION.csv`, no EDF.
+Per block: `..._DOMS_SUMMARY.csv` and the post-block files.
+Per launch: `..._EYETRACKING.csv` (one row per recorded part: EDF names and transfer
 status, calibration / validation and drift-check results, tracker settings,
 `blocking_calls_in_window`) and `..._DISPLAY_CHECK.csv`. A full session also
 writes the `_b00_ALL` files.
+
+Trial position: `block_idx` (1 = CALIBRATION, 2–4 = conditions), `part` (1–2;
+CALIBRATION 1), `trial_idx` (within the part, 1–200) and `block_trial_idx` (within
+the condition, 1–400). `collate_data.R` adds `global_trial` (whole session).
 
 Trial columns added for eye tracking: `et_mode`, `edf_file`, `et_trialid`,
 `et_clock_getsecs_s`, `et_clock_tracker_ms`, `et_clock_gap_ms`,
@@ -115,8 +143,8 @@ python analysis/gaze_measures.py --data data --asc-dir output   # per-trial gaze
 `collate_data.R` writes `data_eye_tracking_all.csv`, `data_eye_tracking.csv`,
 `data_eye_tracking_tracker_blocks.csv`, `data_eye_tracking_postblock_all.csv`,
 `data_eye_tracking_sliders_all.csv` and `data_eye_tracking_display_checks.csv`.
-Real data must have `et_mode == eyelink` on every row and a transferred EDF for
-every block (`--expect-pilot` / `--allow-no-eyetracker` relax this for pilots).
+Real data must have `et_mode == eyelink` on every main-block row and a transferred
+EDF for every main-block part, and none for CALIBRATION (`--expect-pilot` / `--allow-no-eyetracker` relax this for pilots).
 
 `gaze_measures.py` reads ASC files: convert each EDF on the lab PC with
 `edf2asc -y <file>.edf` (EyeLink Developers Kit or Data Viewer). Measures: first
@@ -145,7 +173,7 @@ SDL_VIDEODRIVER=dummy "$PYTHON_BIN" -m unittest discover -s tests -v
 "$PYTHON_BIN" python/check_response_timing.py
 ```
 
-The tests cover schedules, counterbalancing, AOI geometry, luminance, the
+The tests cover schedules, parts, counterbalancing, AOI geometry, luminance, the
 eye-tracker interface (pylink dummy-mode tests run only where pylink is
 installed), gaze measures on synthetic ASC files, and a simulated pilot session
 through the whole chain. `python tests/simulate_sessions.py` runs three
@@ -157,7 +185,7 @@ drift) and checks every RT against ground truth, every tracker message's time
 
 Branched from `pygame_aid_confidence` (`edb0b3d`), itself forked from
 `pygame_atclab@main` (`13a79529bb69`). The aid-confidence features are removed;
-the original atclab block design is restored with 200-trial blocks.
+the original atclab block design is restored with 400-trial blocks in two parts.
 
 ## Author
 Russell J. Boag

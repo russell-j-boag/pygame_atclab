@@ -116,9 +116,10 @@ then say `unverified_override`, and the validator rejects them.)
 run_atclab(pilot = TRUE, screen_width_cm = <measured>, view_distance_cm = <measured>)  # participant 999
 ```
 
-The pilot has 40 CALIBRATION trials and then 20 trials in each of the 3 main
-blocks, with the EyeLink recording (do step 7 first). Follow this script, and note the block and trial number of each
-behaviour (the trial counter is on screen):
+The pilot has 40 CALIBRATION trials (not eye-tracked) and then 2 parts of 20 trials in
+each of the 3 main blocks, with the EyeLink recording (do step 7 first). Follow this script,
+and note the block, part and trial number of each behaviour (the on-screen trial counter
+restarts in each part):
 
 | # | Do this | Expected in the data |
 |---|---------|----------------------|
@@ -127,22 +128,27 @@ behaviour (the trial counter is on screen):
 | c | On 2 trials, press both keys in quick succession. | `response` is the first key. The second is ignored. |
 | d | On ≥ 3 trials, respond as fast as you can (anticipate the onset). | Some `rt_s` < 0.200 are kept in the raw data. The validator reports them under `answered_lt_200ms`, and the analyses exclude them (RT200 rule). |
 | e | Let ≥ 3 trials time out (no key for 10 s). | `response = TIMEOUT`, `feedback = TOO SLOW`, and `rt_s`, `response_timestamp_s` and `correct` are blank. |
-| f | In one main block, after ~5 trials, press **Alt+Q** (Option+Q on a Mac). Esc is deliberately ignored by this task. | That block ends early: the trial in progress is discarded, and the session carries on with the post-block questions and the next block. The validator WARNs `truncated`, and the DMC preparer lists the block under `truncated_blocks`. |
+| f | In part 2 of one main block, after ~5 trials, press **Alt+Q** (Option+Q on a Mac). Esc is deliberately ignored by this task. | That part ends early: the trial in progress is discarded, and the session carries on with the post-block questions and the next block (after part 1 it would carry on with the break and part 2). The validator WARNs `truncated`, and the DMC preparer lists the part under `truncated_blocks`. |
 | g | Finish the session. | All `b00_ALL` files are written. |
 
-After the session, check the resume path for the block you cut short:
+After the session, check the resume path for the part you cut short:
 
 ```r
-run_atclab(pilot = TRUE, block = "AUTOMATION1")  # use the block truncated in (f)
+run_atclab(pilot = TRUE, block = "AUTOMATION1", part = 2)  # use the part truncated in (f)
 ```
 
 The console should print `Loaded CALIBRATION DOMS params from disk` and write
-`results_p999_<new timestamp>_PILOT_b01_AUTOMATION1.csv` (one 20-trial block), with
-its own EDF and `_EYETRACKING.csv` (calibration runs again for a single-block launch).
+`results_p999_<new timestamp>_PILOT_b01_AUTOMATION1_P2.csv` (one 20-trial part,
+`block_trial_idx` 21–40), with its own EDF and `_EYETRACKING.csv` (the tracker is set up
+again for every launch). Without `part`, the launch runs both parts with the break.
 
 **Known limitation:** `collate_data.R` collates the most recent `b00_ALL` file per
-participant. A block re-run on its own writes per-block files only, and these must
-be merged by hand.
+participant. A block or part re-run on its own writes its own files only (with
+`block_idx` 1), and these must be merged by hand. The same goes for a session that
+stops early: `b00_ALL` is written only when a full session finishes, so an unfinished one
+leaves the file of each completed part and no `b00_ALL`. Alt+Q ends only the current part
+during trials, but on the BREAK screen, as on the other screens between blocks, it closes
+the task.
 
 ## 5. Collate, validate and prepare for analysis
 
@@ -162,7 +168,7 @@ system2(py, c("analysis/gaze_measures.py", "--data", "data/pilot_check", "--asc-
 
 **PASS criteria:**
 
-- The validator ends with `VALIDATION PASS`. The only allowed WARN is the block
+- The validator ends with `VALIDATION PASS`. The only allowed WARN is the part
   truncated in (f).
 - The DMC preparer prints `[DMC PREP PASS] ...`, and the R check prints `DMC INPUT PASS`.
   The R check needs the `digest` package, which is part of the DMC pipeline's dependencies.
@@ -178,14 +184,18 @@ system2(py, c("analysis/gaze_measures.py", "--data", "data/pilot_check", "--asc-
   - ≥ 3 timeouts;
   - fast RTs (`answered_lt_200ms` > 0) kept in the raw data;
   - `ignored_pre_onset` ≥ 0;
-  - the truncated block flagged, with every other block complete.
+  - the truncated part flagged, with every other part complete.
 - `rt_s == response_timestamp_s − stimulus_onset_s` to < 1e-9 s, timeouts are blank,
   and the counterbalance row matches the table for participant 999
   (row 3: AUTOMATION1, MANUAL, AUTOMATION2; D = conflict).
-- Eye tracking: `et_mode` is `eyelink` on every row; one tracker-block row per block
-  with `edf_transfer_status = ok` and `edf_bytes` > 0; no blocking tracker call in a
+- Parts: each condition's two parts run back to back and in order, with exact counts in
+  every complete part.
+- Eye tracking: `et_mode` is `eyelink` on every main-block row and `none` on every
+  CALIBRATION row; one tracker row per main-block part (6) and none for CALIBRATION,
+  with `edf_transfer_status = ok` and `edf_bytes` > 0; the first set-up at part 1 of the
+  first condition; no blocking tracker call in a
   response window; the tracker clock runs at 1000 ms per GetSecs second; the
-  validation table (avg / max error per block) is printed; padded AOIs never overlap.
+  validation table (avg / max error per set-up) is printed; padded AOIs never overlap.
 - `gaze_measures.py` prints `[GAZE] PASS`: every trial found in the ASC files, and
   the ASC onset matches `et_onset_tracker_ms` within 1 ms + half the clock-pair gap.
 
@@ -218,29 +228,32 @@ set pixels per degree, which sizes the 1° AOI padding; the console prints
 `screen_pixel_coords` = the window's pixel size (the `SCALED` surface), so the
 EyeLink and the AOIs share one coordinate space.
 
-**Calibration and validation.** Before the first block the camera-setup screen
-appears on the task display (grey background): Enter shows the camera image on the
+**Calibration and validation.** The task connects to the tracker at launch, but the
+`CALIBRATION` staircase is not recorded and needs no set-up or chin rest. Before part 1
+of the first condition, with the participant now at the chin rest, the camera-setup
+screen appears on the task display (grey background): Enter shows the camera image on the
 Display PC, C calibrates (9 points, HV9), V validates, Esc returns. Aim for a
 validation of **average error < 0.5° and maximum < 1.0°** (recommended, not enforced:
 the result is logged in `_EYETRACKING.csv` and printed by the validator). Before
-each later block the experimenter screen offers C = recalibrate or Enter = continue;
-a drift check at the centre follows (Esc during the drift check returns to camera
-setup).
+each later part (including after the break halfway through a block) the experimenter
+screen offers C = recalibrate or Enter = continue; a drift check at the centre follows
+(Esc during the drift check returns to camera setup).
 
-**Recording.** Each block is one EDF on the Host PC (8-character name: block letter
-+ launch time in base 36, so reruns never overwrite) and is copied at the end of the
-block to `output/results_<participant>_<timestamp>_bNN_<BLOCK>.edf`. Check that each
+**Recording.** Each part of a main block is one EDF on the Host PC, 6 per session
+(8-character name: a letter counting the launch's EDFs, A–F, + launch time in base 36,
+so reruns never overwrite). It is copied at the end of the part to
+`output/results_<participant>_<timestamp>_bNN_<BLOCK>_P<part>.edf`. Check that each
 `_EYETRACKING.csv` row says `edf_transfer_status = ok` with non-zero `edf_bytes`. If a
 transfer fails, the EDF is still on the Host PC under `edf_host_name`: copy it with
 the Host software or Data Viewer and rename it to `edf_local_path`.
 
 **Conversion and gaze measures.** Convert each EDF with
-`edf2asc -y results_p999_..._b02_MANUAL.edf` (keep the samples: do not pass `-ns`),
+`edf2asc -y results_p999_..._b02_MANUAL_P1.edf` (keep the samples: do not pass `-ns`),
 then run `analysis/gaze_measures.py` (step 5).
 
 **Mac pilot without the tracker.** `run_atclab(pilot = TRUE, eyetracker = "simulated",
 allow_no_vsync = TRUE)` runs the whole session with a simulated tracker (no pylink
-needed) and writes a synthetic `.asc` per block; collate with `--include-pilot` and
+needed) and writes a synthetic `.asc` per part; collate with `--include-pilot` and
 validate with `--expect-pilot`. `eyetracker = "dummy"` uses pylink's dummy mode
 (no gaze data, no EDF).
 

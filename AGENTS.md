@@ -5,19 +5,22 @@
 
 # Current Task Design
 
-- The session runs one unaided `CALIBRATION` block (300 trials, staircase to 80% accuracy), then the original `pygame_atclab` main blocks with 200 trials each: `MANUAL` (masked aid banner), `AUTOMATION1` (95% aid) and `AUTOMATION2` (65% aid). Keep these block names and the `aid_accuracy_setting` column: the DMC preparer in `aid_reliance_2026_awrl_lba` keys on them. There is no aid-confidence display; do not reintroduce one.
-- Schedules are exact-count (`build_block_schedule`): half the trials are conflicts and aid errors are exact within each conflict status (5 + 5 at 95%, 35 + 35 at 65%), then shuffled. Do not switch back to per-trial Bernoulli draws.
+- The session runs one unaided `CALIBRATION` block (300 trials, staircase to 80% accuracy), then the original `pygame_atclab` main blocks with 400 trials each: `MANUAL` (masked aid banner), `AUTOMATION1` (95% aid) and `AUTOMATION2` (65% aid). Keep these block names and the `aid_accuracy_setting` column: the DMC preparer in `aid_reliance_2026_awrl_lba` keys on them. There is no aid-confidence display; do not reintroduce one.
+- Each main block runs as `N_PARTS` (2) consecutive parts of `PART_N_TRIALS` (200), with a BREAK screen between them. Block instructions come once before part 1; the end-of-block screen, sliders and trust questionnaire once after the last part. Orders and key flips apply to blocks, never to parts. Changing the split is a one-line change, but the BREAK text and the second eye-tracking slide say "half" / "the middle", so they assume two parts. Columns: `part`, `trial_idx` (within the part; what the on-screen counter shows) and `block_trial_idx` (within the block, 1-400).
+- Schedules are exact-count and built separately for every part (`build_block_schedule`): half the trials are conflicts and aid errors are exact within each conflict status (5 + 5 at 95%, 35 + 35 at 65%), then shuffled. Do not switch back to per-trial Bernoulli draws.
 - The 12-row allocation cycle (`COUNTERBALANCE_TABLE`) reproduces the original allocation exactly: participant 1 gets MANUAL, AUTOMATION1, AUTOMATION2, cycling the 6 orders; keys flip every 6 participants. Use `counterbalance_allocation_for_participant` as the source of truth.
-- Single-block runs reuse the participant's newest CALIBRATION DOMS summary from `output/`.
-- `--pilot` (`run_atclab(pilot = TRUE)`) runs 40 calibration trials and 20 per main block (19/1 and 13/7 aid-correct). Files carry a `_PILOT_` tag; `collate_data.R` skips them unless `--include-pilot` is given.
+- Single-block runs (`--block`) run all the block's parts; `--part N` with a main block runs one part. Both reuse the participant's newest CALIBRATION DOMS summary from `output/`.
+- Participant text calls the staircase the "Manual block", never "calibration".
+- `--pilot` (`run_atclab(pilot = TRUE)`) runs 40 calibration trials and 20 per main-block part (19/1 and 13/7 aid-correct per part). Files carry a `_PILOT_` tag; `collate_data.R` skips them unless `--include-pilot` is given.
 
 # Eye Tracking and Display
 
 - `python/eyetracker.py` is the only place that talks to the tracker (`eyelink`, `dummy`, `simulated`, `none`). pylink is imported lazily; `simulated` needs no pylink and is what the tests and the Mac pilot use. `python/eyelink_pygame_display.py` draws calibration on the task window in the task greys.
+- `CALIBRATION` is not eye-tracked (`UNTRACKED_BLOCKS`): no EDF and no set-up; its trials use a `NullTracker` (`et_mode` none, other eye-tracking columns blank). The connection opens at launch, but the first camera set-up, calibration and validation happen at part 1 of the first condition, after the participant has moved to the chin rest. Every later part gets the operator screen; every part gets a drift check and its own EDF.
 - Timing rule: no blocking tracker call (start/stop recording, calibration, drift check, file open/close/transfer) between the onset timestamp and the response or deadline. `BaseTracker._blocking` raises inside a window; `STIM_ONSET` is the only in-window message and is sent only after `mark_onset`. Keep `simulate_sessions.py`'s message-timing (< 1 ms) and placement checks green.
 - Display: greyscale palette (`BG_COLOR` 176, disc 188, routes 96, every element `ELEMENT_COLOR` 30; every clickable button goes through `draw_button`). Any new screen element must stay grey and keep every frame within ±2% of the trial-frame luminance (`tests/test_eye_tracking_display.py`). Info-box and aid-banner sizes are the `*_BASE` layout constants.
 - AOIs: padded by `AOI_PAD_DEG` (1°) using px/deg from `--screen-width-cm` / `--view-distance-cm` and the real surface width. `build_atc_trial` re-draws only the geometry until the padded AC1 / AC2 / AID AOIs never overlap in [0, deadline]; DOMS and conflict status are drawn first. The validator re-checks this exactly from the CSV geometry columns.
-- Real (non-pilot) data must have `et_mode == eyelink` and an EDF that transferred for every block.
+- Real (non-pilot) data must have `et_mode == eyelink` on every main-block row and an EDF that transferred for every main-block part, and no EDF for CALIBRATION.
 
 # Response Timing
 

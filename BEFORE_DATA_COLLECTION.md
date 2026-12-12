@@ -3,6 +3,26 @@
 Confirm these lab values before running real participants. Until then the task uses
 placeholders.
 
+## Open issue: session length
+
+The session does not fit a 90-minute slot as it stands. Estimate from the Semester 1 ATC
+data (48 participants, 500-trial blocks; blocks ranged 23.6–27.6 min per 500 trials):
+
+| Part of the session | Median | Slowest quarter |
+|---|---|---|
+| Instructions | 7 min | 7 min |
+| `CALIBRATION` staircase, 300 trials | 22.0 min | 27.6 min |
+| Eye-tracker set-up | 7 min | 7 min |
+| Three conditions, 6 parts × 200 trials (10.3 / 12.3 min each) | 61.8 min | 73.8 min |
+| **Total** | **about 98 min** | **about 115 min** |
+
+The total leaves out the breaks, slider and trust questions, operator screens and drift
+checks, so real sessions will be longer. The two 7-minute figures are approximate.
+
+**To decide:** book a longer slot or shorten the parts. Part size is the lever:
+`PART_N_TRIALS` in `python/atclab.py`, then `python analysis/export_design_tables.py`. Each 50
+trials removed per part saves about 15 min at the median (6 parts).
+
 ## Screen geometry (sets the visual-angle calculations)
 
 These set the pixels-per-degree conversion. That conversion sizes the 1° padding around each
@@ -33,6 +53,16 @@ gaze region (aid banner, aircraft info boxes, timer) and the minimum spacing bet
 - Instruction slide 2 (the first of the two EYE TRACKING slides) says the camera is "below the
   display". That is right for the desktop mount; change the wording if a station uses the tower
   mount.
+
+## Moving to the chin rest
+
+The instructions and the `CALIBRATION` staircase (the "Manual block" to participants) run without
+the chin rest and without recording. When the staircase questions are done, the first condition's
+instructions appear, and the "press any key" screen before that block leads straight to the
+camera set-up. There is no separate "wait for the experimenter" screen, so the experimenter must
+be there by then to seat the participant at the chin rest. `CALIBRATION` rows still record
+`view_distance_cm` and `px_per_deg`, but these describe the chin-rest position, not where the
+participant sat during the staircase.
 
 ## Two stations
 
@@ -72,4 +102,4 @@ becomes a confound.
   (`screen_width_cm`, `view_distance_cm`, `px_per_deg`).
 - The tracker settings are constants in `python/eyetracker.py` (`SAMPLE_RATE_HZ` 1000,
   `CALIBRATION_TYPE` HV9, pupil area); the eye is chosen on the Host PC. Change them there once
-  the model is known. Each block's values are recorded in the per-launch `_EYETRACKING.csv`.
+  the model is known. Each recorded part's values are recorded in the per-launch `_EYETRACKING.csv`.
