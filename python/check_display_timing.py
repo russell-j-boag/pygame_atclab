@@ -65,7 +65,7 @@ def example_trial(index):
     block = BLOCKS[index % len(BLOCKS)]
     task.apply_block_settings(next(b for b in task.BLOCKS if b["name"] == block))
     acc = task.AID_ACCURACY_BY_BLOCK[block]
-    n = task.PILOT_MAIN_BLOCK_N_TRIALS
+    n = task.PILOT_PART_N_TRIALS
     sched = task.build_block_schedule(n, automation_on=acc is not None, aid_acc=acc or 1.0)[index % n]
     return task.build_atc_trial(
         x_dim=task.SCREEN_WIDTH, aspect_ratio=task.SCREEN_HEIGHT / task.SCREEN_WIDTH, angle_deg=90.0,

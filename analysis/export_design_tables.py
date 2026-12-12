@@ -42,15 +42,21 @@ def counterbalance_csv() -> str:
 
 def design_constants() -> dict:
     blocks = {str(b["name"]).upper(): b for b in task.BLOCKS}
+    sizes = {size: {name: task.block_part_sizes(b, pilot=(size == "pilot")) for name, b in blocks.items()}
+             for size in ("full", "pilot")}
+    for name, b in blocks.items():       # the block dicts and the part rule agree
+        assert sum(sizes["full"][name]) == int(b["N_TRIALS"]), name
     return dict(
         source="python/atclab.py",
         cycle_n=task.COUNTERBALANCE_CYCLE_N,
         calibration_block="CALIBRATION",
         manual_block="MANUAL",
         main_blocks=list(task.MAIN_BLOCK_NAMES),
-        n_trials={"full": {name: int(blocks[name]["N_TRIALS"]) for name in blocks},
-                  "pilot": {"CALIBRATION": task.PILOT_CALIBRATION_N_TRIALS,
-                            **{n: task.PILOT_MAIN_BLOCK_N_TRIALS for n in task.MAIN_BLOCK_NAMES}}},
+        untracked_blocks=list(task.UNTRACKED_BLOCKS),
+        # trials per block (condition total over its parts), parts per block, trials per part
+        n_trials={size: {name: sum(v) for name, v in by_block.items()} for size, by_block in sizes.items()},
+        n_parts={name: len(v) for name, v in sizes["full"].items()},
+        part_n_trials={size: {name: v[0] for name, v in by_block.items()} for size, by_block in sizes.items()},
         aid_accuracy_by_block={name: acc for name, acc in task.AID_ACCURACY_BY_BLOCK.items() if acc is not None},
         masked_banner_blocks=[name for name, b in blocks.items() if b.get("MASKED_AID_BANNER_ON")],
         deadline_s=task.DEADLINE_SEC,

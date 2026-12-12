@@ -18,6 +18,8 @@ design_columns <- c(
 )
 # Eye tracking (python/eyetracker.py) and screen geometry / padded AOIs at onset
 # (x, y, w, h px; vx, vy px/s): the moving aircraft AOIs are exact from these.
+# CALIBRATION is not eye-tracked: its rows have et_mode "none" and the other
+# eye-tracking columns blank. Main blocks have one EDF per part (edf_file).
 et_columns <- c(
   "et_mode", "edf_file", "et_trialid", "et_clock_getsecs_s", "et_clock_tracker_ms",
   "et_clock_gap_ms", "et_onset_tracker_ms", "et_msg_max_send_ms", "et_n_msgs_in_window"
@@ -119,7 +121,9 @@ dat <- latest_per_participant %>%
     participant_id,
     block,
     block_idx,
+    any_of("part"),              # absent from files written before blocks had parts
     trial_idx,
+    any_of("block_trial_idx"),
     stimulus,
     DOMS,
     aid_accuracy_setting,
@@ -136,8 +140,9 @@ dat <- latest_per_participant %>%
     any_of(geometry_columns),
     starts_with("aoi_")
   ) %>%
-  # Contiguous per-participant trial index over the whole session, in presented order.
-  arrange(participant_id, block_idx, trial_idx) %>%
+  # Contiguous per-participant trial index over the whole session, in presented order
+  # (block, then part, then trial within the part).
+  arrange(across(any_of(c("participant_id", "block_idx", "part", "trial_idx")))) %>%
   group_by(participant_id) %>%
   mutate(global_trial = row_number()) %>%
   ungroup() %>%
@@ -239,10 +244,11 @@ str(dat)
 write_csv(dat, file.path(output_dir, "data_eye_tracking_sliders_all.csv"))
 
 
-# 4) Collate per-launch eye-tracker block logs ------------------------------
-# One *_EYETRACKING.csv per task launch (one row per block: EDF host/local name,
-# transfer status, calibration/validation and drift-check results, tracker
-# settings); kept for the runs selected in step 1.
+# 4) Collate per-launch eye-tracker logs -------------------------------------
+# One *_EYETRACKING.csv per task launch (one row per recorded part, i.e. per EDF;
+# none for CALIBRATION: EDF host/local name, transfer status, calibration /
+# validation and drift-check results, tracker settings); kept for the runs
+# selected in step 1.
 
 run_prefixes <- sub("_b00_ALL\\.csv$", "", basename(selected_trial_runs$path))
 et_files <- drop_pilot(list.files(

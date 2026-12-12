@@ -514,12 +514,15 @@ class TaskIntegrationTests(unittest.TestCase):
             self.assertTrue(t.stopped and t.closed)
 
     def test_design_constants_counterbalance_and_staircase_unchanged(self):
-        # Original pygame_atclab design with 200-trial main blocks: 300 calibration
-        # trials (staircase), then MANUAL (masked banner), AUTOMATION1 (95%) and
-        # AUTOMATION2 (65%) in the counterbalanced order.
+        # Original pygame_atclab design with 400-trial main blocks run as two 200-trial
+        # parts: 300 calibration trials (staircase, one part), then MANUAL (masked
+        # banner), AUTOMATION1 (95%) and AUTOMATION2 (65%) in the counterbalanced order.
         self.assertEqual([b['name'] for b in task.BLOCKS],
                          ['CALIBRATION','MANUAL','AUTOMATION1','AUTOMATION2'])
-        self.assertEqual([b['N_TRIALS'] for b in task.BLOCKS],[300,200,200,200])
+        self.assertEqual([b['N_TRIALS'] for b in task.BLOCKS],[300,400,400,400])
+        self.assertEqual([b['N_PARTS'] for b in task.BLOCKS],[1,2,2,2])
+        self.assertEqual([b['PART_N_TRIALS'] for b in task.BLOCKS],[300,200,200,200])
+        self.assertEqual((task.N_PARTS, task.PART_N_TRIALS, task.MAIN_BLOCK_N_TRIALS), (2, 200, 400))
         self.assertEqual([b['AUTOMATION_ACC'] for b in task.BLOCKS],[1.,1.,.95,.65])
         self.assertEqual([b['AUTOMATION_ON'] for b in task.BLOCKS],[False,False,True,True])
         self.assertEqual([b.get('MASKED_AID_BANNER_ON',False) for b in task.BLOCKS],[False,True,False,False])

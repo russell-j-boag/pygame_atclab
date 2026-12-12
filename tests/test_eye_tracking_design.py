@@ -1,6 +1,9 @@
-"""Eye-tracking ATC design: exact schedules, counterbalancing (original allocation),
-pilot scaling, AOI-constrained trial geometry, and block/session integration with
-a fake timing backend and the simulated eye tracker.
+"""Eye-tracking ATC design: exact schedules (per part), counterbalancing (original
+allocation), parts (back to back, a BREAK screen between them, one EDF each), the
+untracked CALIBRATION block, the first tracker set-up at part 1 of the first
+condition, single-block / single-part runs, pilot scaling, AOI-constrained trial
+geometry, and block/session integration with a fake timing backend and the
+simulated eye tracker.
 
 No native input, no real windows (SDL dummy driver) and no study outputs are
 touched (all writes go to temp dirs).
@@ -14,6 +17,7 @@ import itertools
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -136,9 +140,33 @@ class PilotTests(unittest.TestCase):
     def test_pilot_scaling(self):
         app = task.ATCLabApp.__new__(task.ATCLabApp)
         app.pilot = True
-        self.assertEqual([app._block_n_trials(b) for b in task.BLOCKS], [40, 20, 20, 20])
+        self.assertEqual([app._block_part_sizes(b) for b in task.BLOCKS], [[40], [20, 20], [20, 20], [20, 20]])
+        self.assertEqual([app._block_n_trials(b) for b in task.BLOCKS], [40, 40, 40, 40])
         app.pilot = False
-        self.assertEqual([app._block_n_trials(b) for b in task.BLOCKS], [300, 200, 200, 200])
+        self.assertEqual([app._block_part_sizes(b) for b in task.BLOCKS],
+                         [[300], [200, 200], [200, 200], [200, 200]])
+        self.assertEqual([app._block_n_trials(b) for b in task.BLOCKS], [300, 400, 400, 400])
+
+    def test_part_constants_drive_the_blocks(self):
+        # A different split is a one-line change: the blocks follow N_PARTS / PART_N_TRIALS.
+        blocks = {b["name"]: b for b in task.BLOCKS}
+        for name in task.MAIN_BLOCK_NAMES:
+            self.assertEqual((blocks[name]["N_PARTS"], blocks[name]["PART_N_TRIALS"], blocks[name]["N_TRIALS"]),
+                             (task.N_PARTS, task.PART_N_TRIALS, task.N_PARTS * task.PART_N_TRIALS))
+        with patch.object(task, "N_PARTS", 3), patch.object(task, "PART_N_TRIALS", 150):
+            b = task._main_block("MANUAL", automation_acc=None)
+            self.assertEqual(task.block_part_sizes(b), [150, 150, 150])
+        self.assertEqual(task.UNTRACKED_BLOCKS, ("CALIBRATION",))
+        self.assertFalse(task.block_is_eye_tracked("CALIBRATION"))
+        self.assertTrue(all(task.block_is_eye_tracked(n) for n in task.MAIN_BLOCK_NAMES))
+
+    def test_break_text_matches_the_two_part_design(self):
+        # "first half" / "second half" (and the slide's "the break in the middle of each block")
+        # are only right for two parts: change the texts with N_PARTS.
+        self.assertEqual(task.N_PARTS, 2)
+        self.assertEqual(task.BREAK_TITLE, "BREAK")
+        self.assertEqual(task.BREAK_BODY, "You have finished the first half of this block. Take a short break, "
+                                          "then press any key to start the second half.")
 
 
 class AOIGeometryTests(unittest.TestCase):
@@ -251,6 +279,7 @@ def harness_patches(stack, timing):
         ("draw_blank_radar", lambda *a, **k: None),
         ("draw_aid_banner_top_center", lambda *a, **k: None),
         ("run_et_operator_screen", lambda *a, **k: "continue"),
+        ("run_break_screen", lambda *a, **k: {"quit": False}),
         ("time", fake_time),
     ):
         stack.enter_context(patch.object(task, name, value))
@@ -264,7 +293,7 @@ def bare_app(timing, pid=5, pilot=True, tracker=None):
     app.timing = timing
     app.run_ts = "20270301_101500"
     app.has_pm_design = False
-    app.args = argparse.Namespace(pm_prop=0.0, drt=False, trial_csv=None, pilot=pilot, block=None)
+    app.args = argparse.Namespace(pm_prop=0.0, drt=False, trial_csv=None, pilot=pilot, block=None, part=None)
     app.drt_enabled = False
     app.pilot = pilot
     app.staircase = task.DomGapStaircase(on=False, target_acc=.8)
@@ -289,6 +318,8 @@ def bare_app(timing, pid=5, pilot=True, tracker=None):
     app.block_schedule = []
     app.eyetracking_rows = []
     app._et_calibrated = False
+    app._n_edfs = 0
+    app.block_results = []
     app.used_callsigns = set()
     app.tracker = tracker or SimulatedTracker(timing.now, timing.wait, offset_ms=123456.0, seed=pid)
     return app
@@ -300,12 +331,13 @@ class BlockIntegrationTests(unittest.TestCase):
         pygame.init()
 
     def run_block(self, block_name, timing, pilot=True):
+        """Part 1 of a block (block position 3)."""
         block = next(b for b in task.BLOCKS if b["name"] == block_name)
         app = bare_app(timing, pilot=pilot)
         with ExitStack() as stack:
             harness_patches(stack, timing)
             app._prepare_block(block, block_name)
-            app.run_trials(n_trials=app._block_n_trials(block), block_name=block_name, block_idx=3)
+            app.run_trials(n_trials=app._block_part_sizes(block)[0], block_name=block_name, block_idx=3, part=1)
         return app
 
     def test_pilot_blocks_rows_tracker_fields_and_csv(self):
@@ -324,7 +356,8 @@ class BlockIntegrationTests(unittest.TestCase):
                                     for r in rows))
             for i, r in enumerate(rows, 1):
                 self.assertEqual(r["et_mode"], "simulated")
-                self.assertEqual(r["et_trialid"], f"B3T{i}")
+                self.assertEqual(r["et_trialid"], f"B3P1T{i}")
+                self.assertEqual((r["block_idx"], r["part"], r["trial_idx"], r["block_trial_idx"]), (3, 1, i, i))
                 self.assertEqual(r["et_n_msgs_in_window"], 1)
                 self.assertGreaterEqual(r["et_msg_max_send_ms"], 0)
                 self.assertAlmostEqual(r["et_onset_tracker_ms"],
@@ -335,11 +368,11 @@ class BlockIntegrationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 with patch.object(task, "RESULTS_DIR", td):
                     app.base_with_participant = lambda: "p005_20270301_101500_PILOT"
-                    path = app.save_results_csv(block_order=3, block_name=block_name)
+                    path = app.save_results_csv(block_order=3, block_name=block_name, part=1)
                 with open(path) as f:
                     restored = list(csv.DictReader(f))
                 self.assertEqual(list(restored[0].keys()), task.ALL_RESULT_FIELDS)
-                self.assertTrue(path.endswith(f"_b03_{block_name}.csv"))
+                self.assertTrue(path.endswith(f"_b03_{block_name}_P1.csv"))
 
     def test_messages_and_trial_vars_per_trial(self):
         timing = AutoResponder(policy="aid")
@@ -357,7 +390,7 @@ class BlockIntegrationTests(unittest.TestCase):
         for r in app.results:
             self.assertEqual(r["et_n_msgs_in_window"], 1)
 
-    def test_full_size_aid_following_block(self):
+    def test_full_size_aid_following_part(self):
         timing = AutoResponder(policy="aid")
         app = self.run_block("AUTOMATION1", timing, pilot=False)
         rows = app.results
@@ -367,6 +400,270 @@ class BlockIntegrationTests(unittest.TestCase):
         self.assertTrue(all(r["followed_aid"] == 1 for r in rows))
         for status in (0, 1):
             self.assertEqual(sum(1 for r in rows if r["is_conflict"] == status and r["aid_correct"] == 0), 5)
+
+    def test_full_size_condition_has_exact_counts_in_every_part(self):
+        """Both 200-trial parts of each condition, through _run_part (EDF, drift check, trials, CSV):
+        exact counts within each part, so the 400-trial condition totals are exact too."""
+        errors_per_status = {"MANUAL": None, "AUTOMATION1": 5, "AUTOMATION2": 35}
+        for block_name, per_status in errors_per_status.items():
+            block = next(b for b in task.BLOCKS if b["name"] == block_name)
+            timing = AutoResponder(policy="truth")
+            app = bare_app(timing, pilot=False)
+            app._et_calibrated = True          # not the first recorded part: operator screen, then drift check
+            with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+                harness_patches(stack, timing)
+                stack.enter_context(patch.object(task, "RESULTS_DIR", td))
+                app._prepare_block(block, block_name)
+                sizes = app._block_part_sizes(block)
+                for part in (1, 2):
+                    app._run_part(block_name=block_name, block_order=2, part=part, sizes=sizes)
+                names = sorted(p.name for p in Path(td).iterdir())
+            rows = app.block_results
+            self.assertEqual(len(rows), 400)
+            self.assertEqual([r["block_trial_idx"] for r in rows], list(range(1, 401)))
+            self.assertEqual([r["part"] for r in rows], [1] * 200 + [2] * 200)
+            self.assertEqual([r["trial_idx"] for r in rows], list(range(1, 201)) * 2)
+            for part in (1, 2):
+                pr = [r for r in rows if r["part"] == part]
+                self.assertEqual(sum(r["is_conflict"] for r in pr), 100, (block_name, part))
+                if per_status is not None:
+                    for status in (0, 1):
+                        self.assertEqual(sum(1 for r in pr if r["is_conflict"] == status and r["aid_correct"] == 0),
+                                         per_status, (block_name, part, status))
+                self.assertEqual(len({r["edf_file"] for r in pr}), 1)
+            self.assertNotEqual(rows[0]["edf_file"], rows[-1]["edf_file"])
+            self.assertEqual(len({r["et_trialid"] for r in rows}), 400)
+            self.assertEqual([(r["block"], r["part"]) for r in app.eyetracking_rows], [(block_name, 1), (block_name, 2)])
+            self.assertEqual([r["drift_check_status"] for r in app.eyetracking_rows], ["ok", "ok"])
+            for part in (1, 2):
+                self.assertIn(f"results_p005_20270301_101500_b02_{block_name}_P{part}.csv", names)
+                self.assertTrue(any(n.endswith(f"_b02_{block_name}_P{part}.asc") for n in names))
+
+    def test_calibration_trials_are_not_eye_tracked(self):
+        timing = AutoResponder(policy="truth")
+        block = next(b for b in task.BLOCKS if b["name"] == "CALIBRATION")
+        app = bare_app(timing, pilot=True)
+        app.staircase = task.DomGapStaircase(on=True, target_acc=.8)
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            harness_patches(stack, timing)
+            stack.enter_context(patch.object(task, "RESULTS_DIR", td))
+            app._prepare_block(block, "CALIBRATION")
+            app._run_part(block_name="CALIBRATION", block_order=1, part=1, sizes=app._block_part_sizes(block))
+            names = sorted(p.name for p in Path(td).iterdir())
+        self.assertEqual(len(app.block_results), 40)
+        for r in app.block_results:
+            self.assertEqual(r["et_mode"], "none")
+            for k in ("edf_file", "et_trialid", "et_clock_getsecs_s", "et_clock_tracker_ms", "et_clock_gap_ms",
+                      "et_onset_tracker_ms", "et_msg_max_send_ms", "et_n_msgs_in_window"):
+                self.assertEqual(r[k], "", k)
+            self.assertEqual((r["part"], r["block_trial_idx"]), (1, r["trial_idx"]))
+        self.assertEqual(app.tracker.messages, [])          # nothing sent to the (simulated) tracker
+        self.assertEqual(app.tracker.blocking_log, [])      # no EDF, set-up, drift check or recording
+        self.assertEqual(app.eyetracking_rows, [])
+        self.assertEqual(names, ["results_p005_20270301_101500_PILOT_b01_CALIBRATION.csv"])
+
+
+class FlowTracker(SimulatedTracker):
+    """Simulated tracker that also logs its set-up calls into the shared flow log (no ASC files)."""
+
+    def __init__(self, log, timing):
+        super().__init__(timing.now, timing.wait, offset_ms=1000.0, write_asc=False)
+        self.log = log
+        self.hosts = []
+
+    def open_session(self, *a, **k):
+        self.log.append(("connect",))
+        return super().open_session(*a, **k)
+
+    def open_block_file(self, host_name, local_path, preamble=""):
+        self.hosts.append(host_name)
+        self.log.append(("edf_open", re.search(r"_(b\d\d_[A-Z0-9_]+\.edf)$", Path(local_path).name).group(1)))
+        return super().open_block_file(host_name, local_path, preamble)
+
+    def calibrate(self):
+        self.log.append(("calibrate",))
+        return super().calibrate()
+
+    def drift_check(self, x, y):
+        self.log.append(("drift",))
+        return super().drift_check(x, y)
+
+    def close_and_transfer(self):
+        self.log.append(("edf_close",))
+        return super().close_and_transfer()
+
+
+class SessionFlowTests(unittest.TestCase):
+    """ATCLabApp.run() with every screen logged and trials faked (real schedules, real run_trials):
+    the order of screens, parts and tracker set-up for every counterbalance row, and for
+    single-block and single-part runs."""
+
+    @classmethod
+    def setUpClass(cls):
+        pygame.init()
+
+    def run_flow(self, pid, *, pilot, block=None, part=None):
+        log = []
+        timing = AutoResponder(policy="truth")
+        app = bare_app(timing, pid=pid, pilot=pilot)
+        app.counterbalance = None
+        app.participant_id = None
+        app.args.block, app.args.part = block, part
+        app.tracker = FlowTracker(log, timing)
+
+        def fake_build(**kw):
+            aid = kw.get("aid_correct")
+            conf = bool(kw["is_conflict_target"])
+            return types.SimpleNamespace(is_conflict=conf, aoi_rejections=0, aid_correct=aid,
+                                         automation=None if aid is None else task.automation_label_for(conf, aid))
+
+        def fake_run_trial(**kw):
+            tr, ctx, tracker = kw["trial"], kw["et_context"], kw["tracker"]
+            log.append(("trial", ctx["block"], ctx["part"], kw["trial_idx"] + 1, kw["total_trials"], tracker.mode))
+            tracker.message(f"TRIALID {ctx['trialid']}")
+            return {"trial_idx": kw["trial_idx"] + 1, "correct": 1, "is_conflict": int(tr.is_conflict),
+                    "aid_correct": "" if tr.aid_correct is None else int(tr.aid_correct), "et_mode": tracker.mode,
+                    "edf_file": tracker.edf_file_for_rows(),
+                    "et_trialid": ctx["trialid"] if tracker.mode != "none" else ""}
+
+        def logger(event, ret=None, with_name=False):
+            def f(*a, **k):
+                name = k.get("block_name") if "block_name" in k else (a[3] if len(a) > 3 else None)
+                log.append((event, name) if with_name else (event,))
+                return ret() if callable(ret) else ret
+            return f
+
+        item = lambda: [{"slider_idx": 1, "slider_key": "k", "question": "q", "response": 50,
+                         "scale_min": 0, "scale_max": 100}]
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            harness_patches(stack, timing)
+            for name, value in (
+                ("RESULTS_DIR", td),
+                ("run_participant_number_screen", lambda *a, **k: {"participant": pid}),
+                ("build_atc_trial", fake_build),
+                ("run_trial", fake_run_trial),
+                ("run_preblock_screen", logger("preblock", {"quit": False}, with_name=True)),
+                ("run_break_screen", logger("break", {"quit": False})),
+                ("run_et_operator_screen", logger("operator", "continue")),
+                ("show_block_feedback", logger("feedback", None, with_name=True)),
+                ("run_postblock_slider_questions", logger("sliders", item, with_name=True)),
+                ("run_questionnaire_intro_screen", logger("trust_intro", {"quit": False})),
+                ("run_postblock_questionnaire", logger("trust", item)),
+                ("run_endblock_screen", logger("endblock", {"quit": False}, with_name=True)),
+                ("run_experiment_complete_screen", logger("end")),
+            ):
+                stack.enter_context(patch.object(task, name, value))
+            stack.enter_context(patch.object(task.ATCLabApp, "show_instructions",
+                                             lambda self: log.append(("reminder",))))
+            stack.enter_context(patch.object(task.ATCLabApp, "show_block_instructions",
+                                             lambda self, name: log.append(("block_instr", name)) or {"quit": False}))
+            stack.enter_context(patch.object(pygame, "quit", lambda: None))
+            app.run()
+            files = sorted(p.name for p in Path(td).iterdir())
+        # Collapse each run of trial events into ("trials", block, part, n, mode), checking the counter.
+        flow = []
+        for ev in log:
+            if ev[0] != "trial":
+                flow.append(ev)
+                continue
+            _, b, part_no, i, total, mode = ev
+            if flow and flow[-1][0] == "trials" and flow[-1][1:3] == (b, part_no):
+                flow[-1] = ("trials", b, part_no, flow[-1][3] + 1, mode)
+            else:
+                flow.append(("trials", b, part_no, 1, mode))
+            self.assertEqual((i, total), (flow[-1][3], total))     # "Trial i/total" counts within the part
+        return app, flow, files
+
+    @staticmethod
+    def block_events(name, k, sizes, parts, *, first_recorded):
+        """Expected events for one block at position k; returns (events, first_recorded after it)."""
+        ev = [("reminder",), ("block_instr", name), ("preblock", name)]
+        tracked = task.block_is_eye_tracked(name)
+        for j, part in enumerate(parts):
+            if j > 0:
+                ev.append(("break",))
+            if tracked:
+                tag = f"_P{part}" if len(sizes) > 1 else ""
+                ev += [("edf_open", f"b{k:02d}_{name}{tag}.edf"),
+                       ("calibrate",) if first_recorded else ("operator",), ("drift",)]
+                first_recorded = False
+            ev.append(("trials", name, part, sizes[part - 1], "simulated" if tracked else "none"))
+            if tracked:
+                ev.append(("edf_close",))
+        if parts[-1] == len(sizes):
+            ev += [("feedback", name), ("sliders", name)]
+            if task.AID_ACCURACY_BY_BLOCK.get(name):
+                ev += [("trust_intro",), ("trust",)]
+        return ev, first_recorded
+
+    def test_every_order_parts_back_to_back_and_first_setup_at_first_condition(self):
+        blocks = {b["name"]: b for b in task.BLOCKS}
+        for pilot in (False, True):
+            for pid in range(1, 13):
+                with self.subTest(pid=pid, pilot=pilot):
+                    app, flow, files = self.run_flow(pid, pilot=pilot)
+                    order = ["CALIBRATION", *task.counterbalance_allocation_for_participant(pid)["block_order"]]
+                    expected, first = [("connect",)], True
+                    for k, name in enumerate(order, 1):
+                        sizes = task.block_part_sizes(blocks[name], pilot=pilot)
+                        ev, first = self.block_events(name, k, sizes, list(range(1, len(sizes) + 1)),
+                                                      first_recorded=first)
+                        expected += ev
+                    expected.append(("end",))
+                    self.assertEqual(flow, expected)
+                    # Nothing reaches the tracker before CALIBRATION is over; the first set-up is part 1
+                    # of the first condition.
+                    first_edf = flow.index(next(e for e in flow if e[0] == "edf_open"))
+                    self.assertEqual(flow[first_edf], ("edf_open", f"b02_{order[1]}_P1.edf"))
+                    self.assertEqual(flow[first_edf + 1], ("calibrate",))
+                    self.assertEqual(flow.count(("calibrate",)), 1)
+                    self.assertLess(flow.index(("trials", "CALIBRATION", 1, 40 if pilot else 300, "none")), first_edf)
+                    self.assertFalse(any(line.startswith("TRIALID B1") for _, line in app.tracker.messages))
+                    self.assertEqual(len(app.tracker.hosts), 6)
+                    self.assertEqual(len(set(app.tracker.hosts)), 6)
+                    self.assertEqual([h[0] for h in app.tracker.hosts], list("ABCDEF"))
+                    rows = app.all_results
+                    self.assertEqual([(r["block"], r["part"]) for r in rows],
+                                     [(b, p) for b in order for p, n in
+                                      enumerate(task.block_part_sizes(blocks[b], pilot=pilot), 1) for _ in range(n)])
+                    for b in order:
+                        br = [r for r in rows if r["block"] == b]
+                        self.assertEqual([r["block_trial_idx"] for r in br], list(range(1, len(br) + 1)))
+                        for p in {r["part"] for r in br}:
+                            pr = [r for r in br if r["part"] == p]
+                            self.assertEqual(sum(r["is_conflict"] for r in pr), len(pr) // 2)
+                            acc = task.AID_ACCURACY_BY_BLOCK.get(b)
+                            if acc and not pilot:      # exact per part: 5 + 5 (95%) or 35 + 35 (65%) aid errors
+                                for status in (0, 1):
+                                    self.assertEqual(sum(1 for r in pr if r["is_conflict"] == status
+                                                         and r["aid_correct"] == 0), {.95: 5, .65: 35}[acc])
+                    self.assertTrue(any(f.endswith("_b00_ALL.csv") for f in files))
+                    self.assertEqual(sum(f.endswith(("_P1.csv", "_P2.csv")) for f in files), 6)
+
+    def test_single_block_and_single_part_runs(self):
+        blocks = {b["name"]: b for b in task.BLOCKS}
+        cases = (("AUTOMATION1", None, [1, 2]), ("AUTOMATION1", 2, [2]), ("MANUAL", 1, [1]),
+                 ("CALIBRATION", None, [1]))
+        for name, part, parts in cases:
+            with self.subTest(block=name, part=part):
+                app, flow, files = self.run_flow(3, pilot=True, block=name, part=part)
+                sizes = task.block_part_sizes(blocks[name], pilot=True)
+                ev, _ = self.block_events(name, 1, sizes, parts, first_recorded=True)
+                expected = ([("connect",)] if task.block_is_eye_tracked(name) else []) + ev + [("end",)]
+                self.assertEqual(flow, expected)
+                self.assertFalse(any(f.endswith("_b00_ALL.csv") for f in files))
+                rows = app.all_results
+                offset = sum(sizes[:parts[0] - 1])
+                self.assertEqual([r["block_trial_idx"] for r in rows],
+                                 list(range(offset + 1, offset + sum(sizes[p - 1] for p in parts) + 1)))
+                self.assertEqual({r["block_idx"] for r in rows}, {1})
+
+    def test_invalid_part_requests_stop_before_anything_runs(self):
+        for block, part in ((None, 1), ("CALIBRATION", 1), ("MANUAL", 3), ("MANUAL", 0)):
+            with self.subTest(block=block, part=part):
+                with self.assertRaises(SystemExit) as cm:
+                    self.run_flow(3, pilot=True, block=block, part=part)
+                self.assertIn("--part", str(cm.exception))
 
 
 class SessionIntegrationTests(unittest.TestCase):
@@ -417,27 +714,40 @@ class SessionIntegrationTests(unittest.TestCase):
             expected_order = ["CALIBRATION"] + list(alloc["block_order"])
             self.assertEqual(list(dict.fromkeys(blocks)), expected_order)
             self.assertEqual(blocks.count("CALIBRATION"), 40)
-            self.assertTrue(all(blocks.count(b) == 20 for b in task.MAIN_BLOCK_NAMES))
+            self.assertTrue(all(blocks.count(b) == 40 for b in task.MAIN_BLOCK_NAMES))
+            parts = [(r["block"], r["part"]) for r in app.all_results]
+            expected_parts = [("CALIBRATION", 1)] + [(b, p) for b in alloc["block_order"] for p in (1, 2)]
+            self.assertEqual(list(dict.fromkeys(parts)), expected_parts)     # back to back, in order
             self.assertFalse(app.tracker.session_open)
             names = sorted(p.name for p in out.iterdir())
             self.assertTrue(all("_PILOT_" in n for n in names))
-            for i, b in enumerate(expected_order, 1):
-                self.assertTrue(any(n.endswith(f"_b{i:02d}_{b}.csv") for n in names), b)
-                self.assertTrue(any(n.endswith(f"_b{i:02d}_{b}.asc") for n in names), b)
+            self.assertTrue(any(n.endswith("_b01_CALIBRATION.csv") for n in names))
+            self.assertFalse(any("CALIBRATION" in n and n.endswith((".asc", ".edf")) for n in names))
+            for i, b in enumerate(expected_order[1:], 2):
+                for part in (1, 2):
+                    self.assertTrue(any(n.endswith(f"_b{i:02d}_{b}_P{part}.csv") for n in names), (b, part))
+                    self.assertTrue(any(n.endswith(f"_b{i:02d}_{b}_P{part}.asc") for n in names), (b, part))
             self.assertFalse(any("CONFIDENCE" in n for n in names))
             with open(next(out.glob("*_EYETRACKING.csv"))) as f:
                 et = list(csv.DictReader(f))
-            self.assertEqual([r["block"] for r in et], expected_order)
+            self.assertEqual([(r["block"], int(r["part"])) for r in et], expected_parts[1:])
             self.assertEqual({r["edf_transfer_status"] for r in et}, {"simulated_asc"})
-            self.assertEqual([r["calibration_done"] for r in et], ["1", "0", "0", "0"])
-            self.assertEqual(len({r["edf_host_name"] for r in et}), 4)
-            self.assertTrue(all(len(r["edf_host_name"]) <= 8 for r in et))
+            self.assertEqual([r["calibration_done"] for r in et], ["1", "0", "0", "0", "0", "0"])
+            self.assertEqual({r["drift_check_status"] for r in et}, {"ok"})
+            self.assertEqual(len({r["edf_host_name"] for r in et}), 6)
+            self.assertTrue(all(len(r["edf_host_name"]) == 8 for r in et))
             self.assertEqual({r["blocking_calls_in_window"] for r in et}, {"0"})
             with open(next(out.glob("*_b00_ALL.csv"))) as f:
                 rows = list(csv.DictReader(f))
-            self.assertEqual(len(rows), 100)
+            self.assertEqual(len(rows), 160)
             self.assertTrue(all(r["block_order"] == alloc["block_order_str"] for r in rows))
-            self.assertEqual(len({r["et_trialid"] for r in rows}), 100)
+            tracked = [r for r in rows if r["block"] != "CALIBRATION"]
+            self.assertEqual(len({r["et_trialid"] for r in tracked}), 120)
+            self.assertTrue(all(r["et_mode"] == "none" and r["edf_file"] == r["et_trialid"] == ""
+                                for r in rows if r["block"] == "CALIBRATION"))
+            trialids = [line.split()[1] for _, line in app.tracker.messages if line.startswith("TRIALID")]
+            self.assertEqual(trialids, [r["et_trialid"] for r in tracked])
+            self.assertFalse(any(t.startswith("B1") for t in trialids))
 
             if not shutil.which("Rscript"):
                 self.skipTest("Rscript required for collation")
@@ -453,14 +763,18 @@ class SessionIntegrationTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr[-4000:])
             with (dest / "data_eye_tracking.csv").open() as f:
                 coll = list(csv.DictReader(f))
-            self.assertEqual(len(coll), 100)
-            for col in ("et_mode", "edf_file", "et_onset_tracker_ms", "et_msg_max_send_ms", "px_per_deg",
-                        "aoi_ac1_vx", "aoi_aid_w", "followed_aid", "counterbalance_row"):
+            self.assertEqual(len(coll), 160)
+            for col in ("part", "block_trial_idx", "et_mode", "edf_file", "et_onset_tracker_ms",
+                        "et_msg_max_send_ms", "px_per_deg", "aoi_ac1_vx", "aoi_aid_w", "followed_aid",
+                        "counterbalance_row"):
                 self.assertIn(col, coll[0])
+            self.assertEqual([int(r["global_trial"]) for r in coll], list(range(1, 161)))
             with (dest / "data_eye_tracking_tracker_blocks.csv").open() as f:
-                self.assertEqual(len(list(csv.DictReader(f))), 4)
+                self.assertEqual(len(list(csv.DictReader(f))), 6)
             with (dest / "data_eye_tracking_postblock_all.csv").open() as f:
-                self.assertEqual({r["block"] for r in csv.DictReader(f)}, {"AUTOMATION1", "AUTOMATION2"})
+                post = [r["block"] for r in csv.DictReader(f)]
+            self.assertEqual(set(post), {"AUTOMATION1", "AUTOMATION2"})
+            self.assertEqual(post.count("AUTOMATION1"), 1)       # once per block, after part 2 (stub: one item)
 
 
 if __name__ == "__main__":

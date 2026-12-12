@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import re
 import unittest
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -50,6 +51,13 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(b[0], "B")
         self.assertEqual(a[1:], b[1:])
         self.assertNotEqual(a, c)
+        # One letter per EDF in a launch (one EDF per recorded part): 26 distinct 8-character names.
+        names = [et.edf_host_name(k, "20270301_101500") for k in range(1, 27)]
+        self.assertEqual(len(set(names)), 26)
+        self.assertTrue(all(re.fullmatch(r"[A-Z][0-9A-Z]{7}", n) for n in names))
+        for bad in (0, 27):
+            with self.assertRaises(ValueError):
+                et.edf_host_name(bad, "20270301_101500")
 
     def test_message_offsets_are_floored_whole_ms(self):
         self.assertEqual(et.format_message("STIM_ONSET B1T1", 0.0129), "12 STIM_ONSET B1T1")
@@ -114,6 +122,11 @@ class TimingRuleTests(unittest.TestCase):
         tr.message("x")
         self.assertEqual(tr.clock_pair()["et_clock_tracker_ms"], "")
         self.assertEqual(tr.close_and_transfer()["edf_transfer_status"], "no_tracker")
+        # Nothing is sent, so a response window reports no message (blank, not "1 message").
+        tr.begin_response_window(1.0)
+        tr.message("STIM_ONSET B1P1T1", 0.0)
+        self.assertEqual(tr.end_response_window(), {"et_msg_max_send_ms": "", "et_n_msgs_in_window": ""})
+        self.assertEqual(tr.edf_file_for_rows(), "")
 
 
 class SimulatedTrackerTests(unittest.TestCase):

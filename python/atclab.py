@@ -65,29 +65,55 @@ DOMS_EPS_NM = 1e-6       # small buffer to avoid 5nm exactly
 
 # ---------------- Experiment design: reliability x eye tracking -----------
 #
-# The original pygame_atclab design with 200-trial blocks and eye tracking:
-#   CALIBRATION  300 trials, unaided DOMS-gap staircase targeting 80%
-#   MANUAL       200 trials, no aid (masked banner "########")
-#   AUTOMATION1  200 trials, aid 95% correct (high reliability)
-#   AUTOMATION2  200 trials, aid 65% correct (low reliability)
+# The original pygame_atclab design with eye tracking:
+#   CALIBRATION  300 trials, unaided DOMS-gap staircase targeting 80% (NOT eye-tracked)
+#   MANUAL       400 trials, no aid (masked banner "########")
+#   AUTOMATION1  400 trials, aid 95% correct (high reliability)
+#   AUTOMATION2  400 trials, aid 65% correct (low reliability)
 # MANUAL / AUTOMATION1 / AUTOMATION2 follow CALIBRATION in the participant's
-# counterbalanced order. Every block: 50:50 conflict, exact aid-correct counts
-# within each conflict status (build_block_schedule), feedback, fixation.
+# counterbalanced order. Each of them runs as N_PARTS consecutive parts of
+# PART_N_TRIALS trials with a break between parts; every part has its own
+# exact-count schedule (50:50 conflict, exact aid-correct counts within each
+# conflict status: build_block_schedule), its own EDF and its own drift check,
+# so the condition totals are exact too. Feedback and fixation on every trial.
 
 CALIBRATION_N_TRIALS = 300
-MAIN_BLOCK_N_TRIALS = 200
+N_PARTS = 2                  # parts per main block (condition), run back to back with a break between
+PART_N_TRIALS = 200          # trials per part: change this one line to shorten or lengthen the parts
+MAIN_BLOCK_N_TRIALS = N_PARTS * PART_N_TRIALS   # trials per condition (400)
 AID_ACCURACY_HIGH = 0.95
 AID_ACCURACY_LOW = 0.65
 
-# --pilot shortens the session for end-to-end checks (schedules stay exact).
+# --pilot shortens the session for end-to-end checks (schedules stay exact per part).
 PILOT_CALIBRATION_N_TRIALS = 40
-PILOT_MAIN_BLOCK_N_TRIALS = 20
+PILOT_PART_N_TRIALS = 20
 PILOT_CALIB_EXCLUDE_FIRST = 10
 PILOT_CALIB_SUMMARY_LAST_N = 20
 PILOT_FILE_TAG = "PILOT"
 
 MAIN_BLOCK_NAMES = ("MANUAL", "AUTOMATION1", "AUTOMATION2")
 AID_ACCURACY_BY_BLOCK = {"MANUAL": None, "AUTOMATION1": AID_ACCURACY_HIGH, "AUTOMATION2": AID_ACCURACY_LOW}
+
+# The staircase block is not eye-tracked: no EDF and no tracker set-up; its rows
+# have et_mode "none" and blank eye-tracking columns. The first tracker set-up
+# (camera, calibration, validation) is at part 1 of the first condition.
+UNTRACKED_BLOCKS = ("CALIBRATION",)
+if not (N_PARTS >= 1 and PART_N_TRIALS >= 1 and len(MAIN_BLOCK_NAMES) * N_PARTS <= 26):
+    # One Host PC EDF name letter per recorded part (eyetracker.edf_host_name): at most 26 per launch.
+    raise RuntimeError("N_PARTS and PART_N_TRIALS must be >= 1, with at most 26 recorded parts per session.")
+
+
+def block_is_eye_tracked(block_name: str) -> bool:
+    return str(block_name).strip().upper() not in UNTRACKED_BLOCKS
+
+
+# Between the parts of a block (participant screen; key press to go on). The
+# wording assumes N_PARTS == 2 ("first half", "second half"), as does the second
+# EYE TRACKING slide in instructions.py ("after the break in the middle of each
+# block"): change both if N_PARTS changes. PART_N_TRIALS needs no text change.
+BREAK_TITLE = "BREAK"
+BREAK_BODY = ("You have finished the first half of this block. "
+              "Take a short break, then press any key to start the second half.")
 
 # ---------------- Counterbalancing ----------------------------------------
 #
@@ -141,7 +167,9 @@ def _main_block(name: str, *, automation_acc: Optional[float]) -> Dict[str, Any]
     aided = automation_acc is not None
     block = dict(
         name=name,
-        N_TRIALS=MAIN_BLOCK_N_TRIALS,
+        N_TRIALS=MAIN_BLOCK_N_TRIALS,      # condition total = N_PARTS x PART_N_TRIALS
+        N_PARTS=N_PARTS,
+        PART_N_TRIALS=PART_N_TRIALS,
         AUTOMATION_ON=aided,
         AUTOMATION_ACC=float(automation_acc) if aided else 1.0,   # unused when automation is off
         STAIRCASE_ON=False,                # staircase off
@@ -162,6 +190,8 @@ BLOCKS = [
     dict(
         name="CALIBRATION",
         N_TRIALS=CALIBRATION_N_TRIALS,
+        N_PARTS=1,                         # one part, not eye-tracked (UNTRACKED_BLOCKS)
+        PART_N_TRIALS=CALIBRATION_N_TRIALS,
         AUTOMATION_ON=False,               # automation off
         AUTOMATION_ACC=1.0,                # not used (automation off), but harmless
         STAIRCASE_ON=True,                 # staircase on
@@ -177,6 +207,23 @@ BLOCKS = [
     _main_block("AUTOMATION1", automation_acc=AID_ACCURACY_HIGH),
     _main_block("AUTOMATION2", automation_acc=AID_ACCURACY_LOW),
 ]
+
+
+
+def block_part_sizes(block: Dict[str, Any], *, pilot: bool = False) -> List[int]:
+    """Trials in each part of a block: CALIBRATION is one part; each main block is N_PARTS
+    parts of PART_N_TRIALS. --pilot shortens calibration and every part (same N_PARTS)."""
+    name = str(block.get("name", "")).upper()
+    n_parts = int(block.get("N_PARTS", 1))
+    if pilot:
+        if name == "CALIBRATION":
+            return [int(PILOT_CALIBRATION_N_TRIALS)]
+        if name in MAIN_BLOCK_NAMES:
+            return [int(PILOT_PART_N_TRIALS)] * n_parts
+    if "PART_N_TRIALS" in block:
+        return [int(block["PART_N_TRIALS"])] * n_parts
+    return [int(block.get("N_TRIALS", N_TRIALS))]
+
 
 # ---------------- Block instructions -------------------------------------
 # Wording restored from pygame_atclab main.
@@ -649,8 +696,10 @@ AOI_TRIAL_FIELDS = tuple(
 )
 
 ALL_RESULT_FIELDS = [
-    # identifiers
-    "participant_id", "run_timestamp", "block", "block_idx", "trial_idx",
+    # identifiers: block_idx = the block's position in the launch (1 = CALIBRATION in a full
+    # session), part = 1..N_PARTS within the block, trial_idx = 1..PART_N_TRIALS within the
+    # part, block_trial_idx = position in the block (condition) over its parts (1..400)
+    "participant_id", "run_timestamp", "block", "block_idx", "part", "trial_idx", "block_trial_idx",
 
     # counterbalancing / session
     "counterbalance_row", "condition_order_idx", "block_order", "pilot",
@@ -992,13 +1041,14 @@ def build_block_schedule(n_trials: int, *, automation_on: bool,
                          aid_acc: float = AID_ACCURACY_HIGH,
                          rng=None) -> List[Dict[str, Any]]:
     """
-    Pre-build a shuffled, exact-count schedule for one block.
+    Pre-build a shuffled, exact-count schedule for one part of a block (each part of a
+    main block gets its own, so the condition totals are exact too).
 
     - Conflict vs non-conflict: exactly half each (odd n: the extra trial's class is random).
     - Aid correctness (aided blocks): exactly round(n * aid_acc) correct trials, with
       the aid errors split across conflict / non-conflict in proportion to class size
-      (an odd split is resolved at random). 200 trials: 95/5 (AUTOMATION1) and 65/35
-      (AUTOMATION2) aid-correct/incorrect within EACH conflict status; pilot 20 trials:
+      (an odd split is resolved at random). 200-trial part: 95/5 (AUTOMATION1) and 65/35
+      (AUTOMATION2) aid-correct/incorrect within EACH conflict status; pilot 20-trial part:
       19/1 and 13/7 overall, crossed with conflict status as evenly as possible.
     Returns a list of dicts with keys is_conflict_target, aid_correct.
     """
@@ -1430,7 +1480,7 @@ def build_atc_trial(
     pm_prop = max(0.0, min(1.0, float(pm_prop)))
     is_PM = (random.random() < pm_prop) if pm_prop > 0 else False
 
-    # Conflict vs nonconflict: scheduled (exact half/half per block) when provided,
+    # Conflict vs nonconflict: scheduled (exact half/half per part) when provided,
     # otherwise a 50:50 draw.
     if is_conflict_target is None:
         is_conflict_target = (random.random() < 0.5)
@@ -3341,6 +3391,48 @@ def run_endblock_screen(screen, clock, font, block_name: str):
         pygame.display.flip()
 
 
+def break_screen_lines(font) -> List[str]:
+    """BREAK screen lines: the title, a gap, then the body with each sentence starting a new line."""
+    max_w = max(ui(600), SCREEN_WIDTH - 2 * ui(120))
+    body = [ln for sentence in BREAK_BODY.replace(". ", ".\n").split("\n")
+            for ln in wrap_text_lines(font, sentence, max_w)]
+    return [BREAK_TITLE, ""] + body
+
+
+def run_break_screen(screen, clock, font):
+    """
+    Between the parts of a block, in the style of the pre-/end-of-block screens:
+      "BREAK"
+      "You have finished the first half of this block. ..."
+    Any key (after MIN_SCREEN_TIME_MS) goes on to the eye-tracker check and the next part.
+    """
+    min_show_s = MIN_SCREEN_TIME_MS / 1000.0
+    start_time = time.perf_counter()
+    lines = break_screen_lines(font)
+
+    while True:
+        clock.tick(FPS)
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pass  # ignore window close button
+            if event.type == pygame.KEYDOWN:
+                if is_hard_quit_event(event):
+                    return {"quit": True}
+                if (time.perf_counter() - start_time) >= min_show_s:
+                    return {"quit": False}
+
+        screen.fill(BG_COLOR)
+
+        gap = int(font.get_linesize() * 1.5)
+        y0 = SCREEN_HEIGHT // 2 - gap * (len(lines) - 1) // 2
+        for i, line in enumerate(lines):
+            if line:
+                draw_text(screen, font, line, TEXT_COLOR, (SCREEN_WIDTH // 2, y0 + i * gap))
+
+        pygame.display.flip()
+
+
 def run_experiment_complete_screen(screen, clock, font, performance_score_pct: Optional[float] = None):
     """
     Final screen after the last block:
@@ -3697,7 +3789,9 @@ def _et_trial_vars(trial: TrialSpec, et_context: Dict[str, Any], response: str, 
     return [
         ("block", et_context.get("block", "")),
         ("block_idx", et_context.get("block_idx", "")),
+        ("part", et_context.get("part", "")),
         ("trial", et_context.get("trial_idx", "")),
+        ("block_trial", et_context.get("block_trial_idx", "")),
         ("condition", et_context.get("condition", "")),
         ("reliability", rel),
         ("is_conflict", int(trial.is_conflict)),
@@ -4176,6 +4270,8 @@ class ATCLabApp:
         self.block_schedule: List[Dict[str, Any]] = []
         self.eyetracking_rows: List[Dict[str, Any]] = []
         self._et_calibrated = False
+        self._n_edfs = 0                       # EDFs opened in this launch (Host PC name letter)
+        self.block_results: List[Dict[str, Any]] = []   # every part of the current block
 
         # pygame.init() already called in main(), but calling again is harmless
         pygame.display.set_caption("ATC Lab - Eye Tracking")
@@ -4306,10 +4402,15 @@ class ATCLabApp:
     def _ensure_results_dir(self):
         os.makedirs(RESULTS_DIR, exist_ok=True)
 
-    def _build_block_output_path(self, *, block_order: int, block_name: str, suffix: str = "") -> str:
+    def _build_block_output_path(self, *, block_order: int, block_name: str, suffix: str = "",
+                                 part: Optional[int] = None) -> str:
+        """results_<base>_bNN_<BLOCK>[_P<part>]<suffix>.csv; the _P<part> tag only for blocks with
+        more than one part (the trial CSV and EDF of each part of a main block)."""
         base = self.base_with_participant()
         tag = block_tag(block_order)
         bname = str(block_name).upper()
+        if part is not None and self._block_n_parts(bname) > 1:
+            bname = f"{bname}_P{int(part)}"
         return os.path.join(RESULTS_DIR, f"results_{base}_{tag}_{bname}{suffix}.csv")
 
     def _write_csv_rows(
@@ -4376,12 +4477,21 @@ class ATCLabApp:
 
     def _resolve_blocks_to_run(self):
         requested = self._normalize_block_name(getattr(self.args, "block", None))
+        part = getattr(self.args, "part", None)
+
+        if part is not None and requested is None:
+            raise SystemExit("[CLI] --part needs --block (e.g. --block MANUAL --part 2).")
 
         if requested is not None:
             found = self._find_block(requested)
             if found is None:
                 valid = ", ".join(str(b.get("name", f"BLOCK{i+1}")) for i, b in enumerate(BLOCKS))
                 raise SystemExit(f"[CLI] Unknown --block {requested!r}. Valid block names: {valid}")
+            if part is not None:
+                n_parts = len(self._block_part_sizes(found[1]))
+                if n_parts < 2 or not 1 <= int(part) <= n_parts:
+                    raise SystemExit(f"[CLI] --part {part} is not valid for {requested}: it has {n_parts} "
+                                     f"part(s); give --part only for a main block (1..{N_PARTS}).")
             return [found]
 
         calibration = self._find_block("CALIBRATION")
@@ -4449,9 +4559,13 @@ class ATCLabApp:
             params["doms_sd_high"] = float(calib["doms_sd_high"])
         return params
 
-    def _annotate_trial_result(self, result: Dict[str, Any], *, block_name: str, block_idx: int):
+    def _annotate_trial_result(self, result: Dict[str, Any], *, block_name: str, block_idx: int,
+                               part: int = 1, block_trial_idx: Optional[int] = None):
         result["block"] = block_name
         result["block_idx"] = int(block_idx)
+        result["part"] = int(part)
+        result["block_trial_idx"] = int(block_trial_idx if block_trial_idx is not None
+                                        else result.get("trial_idx", 0))
         result["participant_id"] = self._participant_value()
         result["key_conflict"] = self.key_conflict_label
         result["key_nonconf"] = self.key_nonconf_label
@@ -4474,6 +4588,7 @@ class ATCLabApp:
 
     def _reset_block_buffers(self):
         self.results = []
+        self.block_results = []
         self.postblock_slider_responses = []
         self.postblock_responses = []
 
@@ -4502,15 +4617,24 @@ class ATCLabApp:
             return None
         return int(PILOT_CALIB_SUMMARY_LAST_N) if self.pilot else int(CALIB_SUMMARY_LAST_N)
 
+    def _block_part_sizes(self, block: Dict[str, Any]) -> List[int]:
+        return block_part_sizes(block, pilot=self.pilot)
+
     def _block_n_trials(self, block: Dict[str, Any]) -> int:
-        """Trials for a block; --pilot shortens calibration and the main blocks."""
-        name = str(block.get("name", "")).upper()
-        if self.pilot:
-            if name == "CALIBRATION":
-                return int(PILOT_CALIBRATION_N_TRIALS)
-            if name in MAIN_BLOCK_NAMES:
-                return int(PILOT_MAIN_BLOCK_N_TRIALS)
-        return int(block.get("N_TRIALS", N_TRIALS))
+        """Trials in a whole block (condition), over all of its parts."""
+        return sum(self._block_part_sizes(block))
+
+    def _block_n_parts(self, block_name: str) -> int:
+        found = self._find_block(str(block_name).strip().upper())
+        return int(found[1].get("N_PARTS", 1)) if found else 1
+
+    def _parts_to_run(self, block: Dict[str, Any]) -> List[int]:
+        """Every part of the block, or only --part N (single-block runs of a main block)."""
+        n = len(self._block_part_sizes(block))
+        requested = getattr(self.args, "part", None)
+        if requested is None:
+            return list(range(1, n + 1))
+        return [int(requested)]
 
     def _cache_calibration_doms_params(self, block_name: str):
         if str(block_name).upper() != "CALIBRATION":
@@ -4628,7 +4752,8 @@ class ATCLabApp:
     def compute_doms_summary(
         self,
         exclude_first_trials: int = STAIRCASE_BURNIN,
-        summary_last_n: Optional[int] = CALIB_SUMMARY_LAST_N
+        summary_last_n: Optional[int] = CALIB_SUMMARY_LAST_N,
+        rows: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Compute realised DOMS mean/sd separately for conflict vs non-conflict.
@@ -4638,6 +4763,8 @@ class ATCLabApp:
           - exclude the first `exclude_first_trials` burn-in trials of THIS BLOCK
           - from the remaining eligible trials, optionally keep only the last
             `summary_last_n` trials (across both classes combined)
+        Trials are ordered by their position in the block (block_trial_idx, over
+        all parts); rows default to self.results.
         """
         def _is_pm_row(r: Dict[str, Any]) -> bool:
             try:
@@ -4646,7 +4773,7 @@ class ATCLabApp:
                 return False
 
         def _get_trial(r: Dict[str, Any]) -> Optional[int]:
-            v = r.get("trial_idx", "")
+            v = r.get("block_trial_idx", r.get("trial_idx", ""))
             if v in ("", None):
                 return None
             try:
@@ -4675,7 +4802,7 @@ class ATCLabApp:
         # ---------- collect eligible trials first ----------
         eligible_rows = []
 
-        for r in self.results:
+        for r in (self.results if rows is None else rows):
             if _is_pm_row(r):
                 continue
 
@@ -4901,8 +5028,18 @@ class ATCLabApp:
 
         return {"quit": False}
   
-    def run_trials(self, n_trials: int, block_name: str, block_idx: int):
+    def _untracked_tracker(self):
+        """NullTracker for blocks that are not eye-tracked (CALIBRATION): rows say et_mode none."""
+        if getattr(self, "_null_tracker", None) is None:
+            timing = getattr(self, "timing", None)
+            self._null_tracker = NullTracker(clock_fn=timing.now if timing is not None else time.perf_counter)
+        return self._null_tracker
+
+    def run_trials(self, n_trials: int, block_name: str, block_idx: int, part: int = 1, part_offset: int = 0):
+        """One part of a block: n_trials with their own exact-count schedule. The trial counter
+        counts within the part; block_trial_idx = part_offset + trial_idx."""
         total_trials = n_trials
+        tracker = self.tracker if block_is_eye_tracked(block_name) else self._untracked_tracker()
         params = self._resolve_trial_generation_params(block_name)
         sd_low_label = (
             "NA" if params["doms_sd_low"] is None else f"{params['doms_sd_low']:.3f}"
@@ -4925,7 +5062,7 @@ class ATCLabApp:
         )
         if AUTOMATION_ON:
             n_aid_correct = sum(1 for t in self.block_schedule if t["aid_correct"])
-            print(f"[{block_name}] Schedule: {n_aid_correct}/{total_trials} aid-correct "
+            print(f"[{block_name} part {part}] Schedule: {n_aid_correct}/{total_trials} aid-correct "
                   f"(aid accuracy setting {AUTOMATION_ACC})")
         n_rejections = 0
 
@@ -4956,10 +5093,12 @@ class ATCLabApp:
             )
             n_rejections += int(trial.aoi_rejections or 0)
             et_context = {
-                "trialid": f"B{int(block_idx)}T{i + 1}",
+                "trialid": f"B{int(block_idx)}P{int(part)}T{i + 1}",
                 "block": block_name,
                 "block_idx": int(block_idx),
+                "part": int(part),
                 "trial_idx": i + 1,
+                "block_trial_idx": int(part_offset) + i + 1,
                 "condition": block_condition_label(block_name),
             }
  
@@ -4978,18 +5117,19 @@ class ATCLabApp:
                 aid_font=self.aid_font,
                 run_ts=self.run_ts,
                 timing=self.timing,
-                tracker=self.tracker,
+                tracker=tracker,
                 et_context=et_context,
             )
 
-            self._annotate_trial_result(res, block_name=block_name, block_idx=block_idx)
+            self._annotate_trial_result(res, block_name=block_name, block_idx=block_idx, part=part,
+                                        block_trial_idx=int(part_offset) + i + 1)
 
             if "quit" in res and res["quit"]:
                 break
 
             self.results.append(res)
             self._update_staircase_from_result(trial, res)
-        print(f"[{block_name}] AOI geometry re-draws: {n_rejections} over {len(self.results)} trials")
+        print(f"[{block_name} part {part}] AOI geometry re-draws: {n_rejections} over {len(self.results)} trials")
 
     # ---------------- Eye tracker: session, blocks, per-launch CSV ----------------
 
@@ -5003,17 +5143,27 @@ class ATCLabApp:
                                   bg_color=BG_COLOR, fg_color=ELEMENT_COLOR, font=self.font)
         print(f"[EYETRACKER] mode={self.tracker.mode} version={self.tracker.tracker_version!r}")
 
-    def _et_start_block(self, *, block_order: int, block_name: str) -> Dict[str, Any]:
-        """Per-block EDF, (re)calibration and drift check, before the block's first trial."""
+    def _et_start_part(self, *, block_order: int, block_name: str, part: int = 1) -> Optional[Dict[str, Any]]:
+        """Per-part EDF, (re)calibration and drift check, before the part's first trial.
+
+        Blocks that are not eye-tracked (CALIBRATION) get nothing: no EDF, no set-up (None).
+        The first recorded part of a launch gets the camera set-up, calibration and validation
+        (in a full session: part 1 of the first condition); every later part gets the operator
+        screen (C = recalibrate) first. Every recorded part ends its start with a drift check.
+        """
+        if not block_is_eye_tracked(block_name):
+            return None
         info: Dict[str, Any] = {"calibration_done": 0}
         if self.tracker.mode == "none":
             return info
-        host = edf_host_name(block_order, self.run_ts)
-        local = self._build_block_output_path(block_order=block_order, block_name=block_name)[:-4] + ".edf"
-        preamble = f"ATC eye tracking participant {self._participant_value()} block {block_name} run {self.run_ts}"
+        self._n_edfs = int(getattr(self, "_n_edfs", 0)) + 1
+        host = edf_host_name(self._n_edfs, self.run_ts)
+        local = self._build_block_output_path(block_order=block_order, block_name=block_name, part=part)[:-4] + ".edf"
+        preamble = (f"ATC eye tracking participant {self._participant_value()} block {block_name} "
+                    f"part {int(part)} run {self.run_ts}")
         self.tracker.open_block_file(host, local, preamble=preamble)
         if not self._et_calibrated:
-            info.update(self.tracker.calibrate())             # session start: camera setup + calibration + validation
+            info.update(self.tracker.calibrate())             # first recorded part: camera setup + calibration + validation
             self._et_calibrated = True
         else:
             choice = run_et_operator_screen(self.screen, self.clock, self.font, block_name)
@@ -5026,18 +5176,22 @@ class ATCLabApp:
             print(f"[EYETRACKER] validation avg {avg} deg, max {mx} deg "
                   f"({'meets' if ok else 'DOES NOT meet'} the recommended avg < {RECOMMENDED_AVG_ERR_DEG} / "
                   f"max < {RECOMMENDED_MAX_ERR_DEG} deg)")
-        self.tracker.message(f"BLOCK_START {block_name} {block_order}")
+        self.tracker.message(f"BLOCK_START {block_name} {block_order} PART {int(part)}")
         return info
 
-    def _et_end_block(self, *, block_order: int, block_name: str, started: Dict[str, Any]):
-        self.tracker.message(f"BLOCK_END {block_name} {block_order}")
+    def _et_end_part(self, *, block_order: int, block_name: str, part: int = 1,
+                     started: Optional[Dict[str, Any]] = None):
+        """Close and transfer the part's EDF; one row per recorded part in the per-launch CSV."""
+        if started is None:                     # not eye-tracked (CALIBRATION): nothing to close or log
+            return
+        self.tracker.message(f"BLOCK_END {block_name} {block_order} PART {int(part)}")
         transfer = self.tracker.close_and_transfer()
         row = {k: "" for k in ET_BLOCK_FIELDS}
         row.update(self.tracker.session_fields())
         row.update({k: v for k, v in started.items() if k in row})
         row.update(
             participant_id=self._participant_value(), run_timestamp=self.run_ts, pilot=int(self.pilot),
-            block=block_name, block_idx=int(block_order), edf_host_name=self.tracker.edf_host_name,
+            block=block_name, block_idx=int(block_order), part=int(part), edf_host_name=self.tracker.edf_host_name,
             edf_local_path=transfer.get("edf_local_path", ""), edf_transfer_status=transfer.get("edf_transfer_status", ""),
             edf_bytes=transfer.get("edf_bytes", ""), n_trials_recorded=self.tracker.n_trials_recorded,
             blocking_calls_in_window=len(self.tracker.window_violations),
@@ -5045,22 +5199,23 @@ class ATCLabApp:
         )
         self.eyetracking_rows.append(row)
         self.save_eyetracking_csv()
-        print(f"[EYETRACKER] {block_name}: {row['edf_transfer_status']} {row['edf_local_path']}")
+        print(f"[EYETRACKER] {block_name} part {part}: {row['edf_transfer_status']} {row['edf_local_path']}")
 
     def save_eyetracking_csv(self) -> str:
-        """One row per block: results_<participant>_<ts>[_PILOT]_EYETRACKING.csv (rewritten after each block)."""
+        """One row per recorded part: results_<participant>_<ts>[_PILOT]_EYETRACKING.csv (rewritten after each part)."""
         self._ensure_results_dir()
         out_path = os.path.join(RESULTS_DIR, f"results_{self.base_with_participant()}_EYETRACKING.csv")
         self._write_csv_rows(out_path=out_path, fieldnames=list(ET_BLOCK_FIELDS), rows=self.eyetracking_rows)
         return out_path
 
-    def save_results_csv(self, *, block_order: int, block_name: str):
+    def save_results_csv(self, *, block_order: int, block_name: str, part: Optional[int] = None):
+        """The current part's trials: results_<base>_bNN_<BLOCK>[_P<part>].csv."""
         if not getattr(self, "results", None):
             print("No results to save.")
             return None
 
         self._ensure_results_dir()
-        out_path = self._build_block_output_path(block_order=block_order, block_name=block_name)
+        out_path = self._build_block_output_path(block_order=block_order, block_name=block_name, part=part)
         fieldnames = list(ALL_RESULT_FIELDS)
         rows = [normalize_result_row(r, fieldnames) for r in self.results]
         self._write_csv_rows(out_path=out_path, fieldnames=fieldnames, rows=rows)
@@ -5222,18 +5377,43 @@ class ATCLabApp:
         self._set_key_mapping()
         blocks_to_run = self._resolve_blocks_to_run()
         self.save_display_check_csv()
-        self._et_open_session()
+        # Connect at launch (an unreachable Host PC stops the session before the staircase), but
+        # only if something in this launch is recorded; nothing is set up or recorded until the
+        # first eye-tracked part (in a full session: part 1 of the first condition).
+        if any(block_is_eye_tracked(block.get("name", "")) for _, block in blocks_to_run):
+            self._et_open_session()
         try:
             self._run_blocks(blocks_to_run)
         finally:
             if self.tracker.session_open:
                 self.tracker.close_session()
 
+    def _run_part(self, *, block_name: str, block_order: int, part: int, sizes: List[int]):
+        """One part: EDF + set-up / operator screen + drift check, trials, EDF transfer, part CSV."""
+        self.results = []
+        et_started = self._et_start_part(block_order=block_order, block_name=block_name, part=part)
+        self.run_trials(n_trials=sizes[part - 1], block_name=block_name, block_idx=block_order,
+                        part=part, part_offset=sum(sizes[:part - 1]))
+        self._et_end_part(block_order=block_order, block_name=block_name, part=part, started=et_started)
+        self.save_results_csv(block_order=block_order, block_name=block_name, part=part)
+        self.all_results.extend([dict(r) for r in self.results])
+        self.block_results.extend([dict(r) for r in self.results])
+
     def _run_blocks(self, blocks_to_run):
+        """
+        Per block: task reminder, block instructions and the pre-block screen (once, before the
+        first part run); then its parts back to back, with the BREAK screen between them (each
+        part starts with its own EDF, operator screen and drift check); then, if the launch ran
+        the block's last part, the DOMS summary, the end-of-block screen, the post-block sliders
+        and (aid blocks) the trust questionnaire, once. Option/Alt+Q ends the current part early
+        and the session goes on.
+        """
         for loop_idx, (b_idx, block) in enumerate(blocks_to_run):
             is_last_block = (loop_idx == len(blocks_to_run) - 1)
             name = str(block.get("name", f"BLOCK{b_idx+1}"))
-            n_trials = self._block_n_trials(block)
+            sizes = self._block_part_sizes(block)
+            parts = self._parts_to_run(block)
+            ends_block = parts[-1] == len(sizes)
             self.show_instructions()
             bi = self.show_block_instructions(name)
             if isinstance(bi, dict) and bi.get("quit"):
@@ -5245,31 +5425,36 @@ class ATCLabApp:
                 return
 
             presented_order = loop_idx + 1
-            et_started = self._et_start_block(block_order=presented_order, block_name=name)
             self._prepare_block(block, name)
-            self.run_trials(n_trials=n_trials, block_name=name, block_idx=presented_order)
-            self._et_end_block(block_order=presented_order, block_name=name, started=et_started)
-            self.save_results_csv(block_order=presented_order, block_name=name)
-            self.all_results.extend([dict(r) for r in self.results])
-            self.doms_stats = self.compute_doms_summary(
-                exclude_first_trials=self._summary_exclusion_trials(name),
-                summary_last_n=self._summary_last_n(name),
-            )
-            self.save_doms_summary_csv(block_order=presented_order, block_name=name)
-            self._cache_calibration_doms_params(name)
+            for k, part in enumerate(parts):
+                if k > 0:
+                    brk = run_break_screen(self.screen, self.clock, self.font)
+                    if isinstance(brk, dict) and brk.get("quit"):
+                        pygame.quit()
+                        return
+                self._run_part(block_name=name, block_order=presented_order, part=part, sizes=sizes)
+            self.results = list(self.block_results)     # the whole block, for the summary and feedback
 
-            show_fb = bool(block.get("SHOW_BLOCK_FEEDBACK", False))
             did_show_fb = False
-            if show_fb and self.results:
-                show_block_feedback(self.screen, self.clock, self.font, self.results, block_name=name)
-                did_show_fb = True
+            if ends_block:
+                self.doms_stats = self.compute_doms_summary(
+                    exclude_first_trials=self._summary_exclusion_trials(name),
+                    summary_last_n=self._summary_last_n(name),
+                )
+                self.save_doms_summary_csv(block_order=presented_order, block_name=name)
+                self._cache_calibration_doms_params(name)
 
-            if self._run_postblock_slider_flow(block_name=name, block_order=presented_order):
-                pygame.quit()
-                return
-            if self._run_postblock_questionnaire_flow(block_name=name, block_order=presented_order):
-                pygame.quit()
-                return
+                show_fb = bool(block.get("SHOW_BLOCK_FEEDBACK", False))
+                if show_fb and self.results:
+                    show_block_feedback(self.screen, self.clock, self.font, self.results, block_name=name)
+                    did_show_fb = True
+
+                if self._run_postblock_slider_flow(block_name=name, block_order=presented_order):
+                    pygame.quit()
+                    return
+                if self._run_postblock_questionnaire_flow(block_name=name, block_order=presented_order):
+                    pygame.quit()
+                    return
 
             if is_last_block:
                 self._finalize_experiment(ran_multiple_blocks=len(blocks_to_run) > 1)
@@ -5295,7 +5480,8 @@ def block_condition_label(block_name: str) -> str:
 
 
 def run_et_operator_screen(screen, clock, font, block_name: str) -> str:
-    """Before blocks 2+: the experimenter recalibrates (C) or goes on to the drift check (Enter / Space)."""
+    """Before every recorded part after the first: the experimenter recalibrates (C) or goes on to
+    the drift check (Enter / Space)."""
     lines = [
         "Eye tracker check",
         "",
@@ -5348,15 +5534,23 @@ def parse_args():
         "--block",
         type=str,
         default=None,
-        help="Run only a single block by name (CALIBRATION/MANUAL/AUTOMATION1/AUTOMATION2). "
+        help="Run only a single block by name (CALIBRATION/MANUAL/AUTOMATION1/AUTOMATION2), with "
+             "all of its parts unless --part is given. "
              "Example: --block CALIBRATION (leading '-' tolerated: --block -calibration)."
+    )
+    parser.add_argument(
+        "--part",
+        type=int,
+        default=None,
+        help=(f"With --block <main block>: run only this part (1..{N_PARTS}), e.g. to resume after a "
+              "crash. Without --part a single-block run runs every part of the block."),
     )
     parser.add_argument(
         "--pilot",
         action="store_true",
         default=False,
         help=(f"Short pilot session: {PILOT_CALIBRATION_N_TRIALS} calibration trials and "
-              f"{PILOT_MAIN_BLOCK_N_TRIALS} trials per main block; output files are tagged "
+              f"{N_PARTS} x {PILOT_PART_N_TRIALS} trials per main block; output files are tagged "
               f"_{PILOT_FILE_TAG}_ and pilot/real calibrations are never mixed."),
     )
     parser.add_argument("--eyetracker", choices=ET_MODES, default="eyelink",
@@ -5403,7 +5597,8 @@ def main():
     print(f"[DISPLAY] {SCREEN_WIDTH}x{SCREEN_HEIGHT} UI_SCALE={UI_SCALE:.3f} GEOM_SCALE={GEOM_SCALE:.3f}")
     print(f"[CLI] AUTOMATION_ON={AUTOMATION_ON} AUTOMATION_ACC={AUTOMATION_ACC} AUTOMATION_DELAY_SEC={AUTOMATION_DELAY_SEC}")
     if bool(getattr(args, "pilot", False)):
-        print(f"[CLI] PILOT session: calibration={PILOT_CALIBRATION_N_TRIALS}, main blocks={PILOT_MAIN_BLOCK_N_TRIALS} trials")
+        print(f"[CLI] PILOT session: calibration={PILOT_CALIBRATION_N_TRIALS}, "
+              f"main blocks={N_PARTS} x {PILOT_PART_N_TRIALS} trials")
     print(f"[CLI] eyetracker={args.eyetracker} screen_width_cm={args.screen_width_cm} "
           f"view_distance_cm={args.view_distance_cm} show_aois={args.show_aois}")
 

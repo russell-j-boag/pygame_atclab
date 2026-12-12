@@ -9,10 +9,12 @@ One interface, four backends, selected with ``--eyetracker`` (R: ``eyetracker``)
   simulated  pure Python, no pylink: a simulated tracker clock
              (GetSecs*1000 + offset + slow drift), every message logged with its
              tracker timestamp, synthetic gaze (fixations, saccades, blinks, pupil
-             area) written as an EyeLink-style ASC file per block, plus the true
+             area) written as an EyeLink-style ASC file per recorded part, plus the true
              per-trial gaze measures for testing analysis/gaze_measures.py.
              Used for Mac pilots and tests/simulate_sessions.py.
-  none       no tracker (rows say et_mode=none).
+  none       no tracker (rows say et_mode=none; the other eye-tracking columns are blank).
+             The task also uses a NullTracker for the CALIBRATION block, which is
+             never eye-tracked.
 
 pylink is imported lazily, only by the eyelink/dummy backends.
 
@@ -62,9 +64,9 @@ ET_TRIAL_FIELDS = (
     "et_msg_max_send_ms", "et_n_msgs_in_window",
 )
 
-# One row per block in results_<participant>_<ts>[_PILOT]_EYETRACKING.csv.
+# One row per recorded part (main blocks only) in results_<participant>_<ts>[_PILOT]_EYETRACKING.csv.
 ET_BLOCK_FIELDS = (
-    "participant_id", "run_timestamp", "pilot", "block", "block_idx", "et_mode",
+    "participant_id", "run_timestamp", "pilot", "block", "block_idx", "part", "et_mode",
     "edf_host_name", "edf_local_path", "edf_transfer_status", "edf_bytes",
     "calibration_done", "calibration_result", "validation_avg_err_deg", "validation_max_err_deg",
     "validation_eye", "validation_meets_recommendation", "validation_message",
@@ -99,16 +101,20 @@ def _base36(n: int, width: int) -> str:
     return out.rjust(width, "0")[-width:]
 
 
-def edf_host_name(block_order: int, run_ts: str) -> str:
-    """8-character Host PC EDF name, unique per launch (second) and block.
+def edf_host_name(file_order: int, run_ts: str) -> str:
+    """8-character Host PC EDF name (EyeLink's 8.3 limit), unique per launch (second) and EDF.
 
-    Letter for the block position (A = 1st block, B = 2nd, ...) followed by the
-    launch time (run_ts, %Y%m%d_%H%M%S) in seconds since 2026-01-01 as 7 base-36
-    characters, so reruns never overwrite an earlier file on the Host PC.
+    Letter for the EDF's position in the launch (A = the first EDF opened, B = the
+    second, ...; the task opens one per recorded part, so in a full session A is part 1
+    of the first condition) followed by the launch time (run_ts, %Y%m%d_%H%M%S) in
+    seconds since 2026-01-01 as 7 base-36 characters, so reruns never overwrite an
+    earlier file on the Host PC. Unique for up to 26 EDFs per launch.
     """
     stamp = datetime.strptime(str(run_ts), "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
     seconds = max(0, int((stamp - EDF_EPOCH).total_seconds()))
-    letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[(int(block_order) - 1) % 26]
+    if not 1 <= int(file_order) <= 26:
+        raise ValueError(f"EDF position {file_order} outside 1..26 (one letter per EDF in a launch)")
+    letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[int(file_order) - 1]
     name = letter + _base36(seconds, 7)
     assert re.fullmatch(r"[A-Za-z0-9_]{1,8}", name)
     return name
@@ -317,15 +323,24 @@ class BaseTracker:
 
 
 class NullTracker(BaseTracker):
-    """--eyetracker none."""
+    """--eyetracker none, and the CALIBRATION block (never eye-tracked).
+
+    Nothing is sent, so the window message columns stay blank (not "1 message")."""
 
     mode = "none"
+
+    def message(self, text: str, offset_s: Optional[float] = None) -> float:
+        return 0.0
+
+    def end_response_window(self) -> Dict[str, Any]:
+        super().end_response_window()
+        return {"et_msg_max_send_ms": "", "et_n_msgs_in_window": ""}
 
 
 # ---------------------------------------------------------------- simulated
 
 class SimulatedTracker(BaseTracker):
-    """Pure-Python tracker: simulated clock, message log, synthetic ASC per block."""
+    """Pure-Python tracker: simulated clock, message log, synthetic ASC per recorded part."""
 
     mode = "simulated"
 

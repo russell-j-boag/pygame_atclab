@@ -50,16 +50,42 @@ run_instructions <- function(atclab_script = "python/instructions.py",
 }
 
 
+# Helper to validate a part number (single-block runs of a main block only)
+validate_part <- function(part, block) {
+  if (is.null(part)) {
+    return(NULL)
+  }
+
+  stopifnot(is.numeric(part), length(part) == 1, part >= 1, part == round(part))
+
+  if (is.null(block) || block == "CALIBRATION") {
+    stop("`part` needs `block` set to a main block (MANUAL, AUTOMATION1 or AUTOMATION2).")
+  }
+
+  as.integer(part)
+}
+
+
 # Helper function to run task
 #
-# The full session (no `block`) runs CALIBRATION (300 trials) then MANUAL,
-# AUTOMATION1 (95% aid) and AUTOMATION2 (65% aid), 200 trials each, in the
-# participant's counterbalanced order; the participant number is typed on the
-# first pygame screen. Block lengths and aid accuracies are defined in
-# python/atclab.py, so `n_trials`, `automation_on` and `automation_acc` do not
-# change the session (each block sets its own).
-# `pilot = TRUE` runs a short session (40 calibration trials, 20 per main block)
-# whose output files carry a _PILOT_ tag.
+# The full session (no `block`) runs CALIBRATION (300 trials, not eye-tracked)
+# then MANUAL, AUTOMATION1 (95% aid) and AUTOMATION2 (65% aid) in the
+# participant's counterbalanced order. Each of these three runs as two
+# consecutive 200-trial parts (400 trials) with a break between them; each part
+# has its own EDF and drift check. The participant number is typed on the first
+# pygame screen. Block lengths, part sizes (N_PARTS, PART_N_TRIALS) and aid
+# accuracies are defined in python/atclab.py, so `n_trials`, `automation_on` and
+# `automation_acc` do not change the session (each block sets its own).
+# `pilot = TRUE` runs a short session (40 calibration trials, 2 x 20 per main
+# block) whose output files carry a _PILOT_ tag.
+#
+# Single-block runs (e.g. after a crash): `block = "MANUAL"` runs the whole
+# condition (both parts, with the break); `block = "MANUAL", part = 2` runs only
+# that part. Either way the block's reminder, instructions and pre-block screen
+# come first, and its end-of-block screen, sliders and trust questionnaire come
+# only when the run includes the block's last part. A single-block launch writes
+# per-part files only (no _b00_ALL file), with block_idx 1, and does its own
+# camera set-up and calibration before its first part.
 # The task window is vsync-locked and verified at launch; if verification fails
 # the task stops with a [DISPLAY TIMING ERROR]. `allow_no_vsync = TRUE` is for
 # development only (rows then record display_sync = "unverified_override").
@@ -67,7 +93,7 @@ run_instructions <- function(atclab_script = "python/instructions.py",
 # Eye tracking: `eyetracker = "eyelink"` (default; data collection) connects to
 # the EyeLink Host PC at `eyelink_ip` and stops with an [EYE TRACKER ERROR] if it
 # cannot. "simulated" runs without pylink or a tracker (Mac pilots; writes a
-# synthetic .asc per block), "dummy" uses pylink's dummy mode, "none" records no
+# synthetic .asc per part), "dummy" uses pylink's dummy mode, "none" records no
 # gaze. `screen_width_cm` (visible image width) and `view_distance_cm` (eye to
 # screen at the chin rest) set pixels per degree for the AOI padding: MEASURE
 # them in the lab; the defaults (53 / 60 cm) are placeholders.
@@ -83,6 +109,7 @@ run_atclab <- function(n_trials         = 20,
                        width            = NULL,
                        height           = NULL,
                        block            = NULL,
+                       part             = NULL,
                        pilot            = FALSE,
                        allow_no_vsync   = FALSE,
                        eyetracker       = "eyelink",
@@ -108,12 +135,17 @@ run_atclab <- function(n_trials         = 20,
   }
   
   block <- validate_block(block)
+  part <- validate_part(part, block)
   py_bin <- get_python_bin(conda_env)
   
   args <- c(atclab_script, "--n-trials", as.character(n_trials))
   
   if (!is.null(block)) {
     args <- c(args, "--block", block)
+  }
+
+  if (!is.null(part)) {
+    args <- c(args, "--part", as.character(part))
   }
 
   if (isTRUE(pilot)) {
@@ -176,9 +208,10 @@ run_atclab <- function(n_trials         = 20,
 # # You can run one block at a time by selecting a specific block
 # # (main blocks reuse the participant's latest CALIBRATION DOMS summary):
 # run_atclab(block = "CALIBRATION")
-# run_atclab(block = "MANUAL")
+# run_atclab(block = "MANUAL")               # both parts, with the break
 # run_atclab(block = "AUTOMATION1")
 # run_atclab(block = "AUTOMATION2")
+# run_atclab(block = "AUTOMATION1", part = 2)  # one part only (e.g. resume after a crash)
 #
 # # Short pilot session (files tagged _PILOT_), e.g. on a Mac without the tracker:
 # run_atclab(pilot = TRUE, eyetracker = "simulated", allow_no_vsync = TRUE)
