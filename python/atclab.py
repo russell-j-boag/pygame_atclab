@@ -2352,7 +2352,9 @@ def draw_aoi_overlay(screen, trial, elapsed: float, font=None):
         rect = pygame.Rect(int(round(x + vx * elapsed)), int(round(y + vy * elapsed)), int(round(w)), int(round(h)))
         pygame.draw.rect(screen, AOI_DEBUG_COLOR, rect, max(1, ui(2)))
         if font is not None:
-            screen.blit(font.render(name, True, AOI_DEBUG_COLOR), (rect.left + 3, rect.top + 2))
+            # Bottom-left corner, kept on screen: the AOIs at the edges run past it.
+            label = font.render(name, True, AOI_DEBUG_COLOR)
+            screen.blit(label, (max(rect.left, 0) + 5, rect.bottom - label.get_height() - 2))
 
 
 # ---------------- Screens: background, fixation, trial --------------------
