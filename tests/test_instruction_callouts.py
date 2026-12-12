@@ -30,13 +30,15 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 RESOLUTIONS = ((1920, 1080), (1280, 720))
 EYE_TRACKING_BODIES = (
-    "We will record where you look on the screen with an eye tracker, a small camera below the display.\n\n"
-    "Please rest your chin on the chin rest and your forehead against the bar, and keep your head as still "
-    "as you can while the trials are running.\n\n"
+    "From the second block onwards, we will record where you look on the screen with an eye tracker, "
+    "a small camera below the display.\n\n"
+    "In those blocks, please rest your chin on the chin rest and your forehead against the bar, and keep "
+    "your head as still as you can while the trials are running.\n\n"
     "You can blink as usual. If you need to move or take a break, wait until the end of a trial.",
-    "Before the first block, and sometimes between blocks, you will see a series of dots. "
-    "Look at the centre of each dot until it moves.\n\n"
-    "Before every block you will also see a single dot. Look at it until it disappears.\n\n"
+    "After the first block, you will move to the chin rest and see a series of dots. "
+    "You may see them again between blocks. Look at the centre of each dot until it moves.\n\n"
+    "A single dot will also appear at the start of every block from then on, and after the break "
+    "in the middle of each block. Look at it until it disappears.\n\n"
     "The experimenter will check the camera between blocks.",
 )
 # Slides (1-based) where a callout box may cover a short piece of route line: the conflict
