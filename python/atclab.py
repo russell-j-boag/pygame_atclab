@@ -339,19 +339,21 @@ HUD_CORNER_PAD_BASE = 16
 AID_LABELS = ("CONFLICT", "NON-CONF")
 
 # ---------------- Areas of interest (AOIs) and screen geometry -----------
-# Placeholders: measure the lab screen's visible width and the eye-to-screen
-# distance and pass them with --screen-width-cm / --view-distance-cm (R:
-# screen_width_cm / view_distance_cm). px_per_deg uses the actual window
-# surface width, which is also the EyeLink screen_pixel_coords space.
+# The study's viewing distance is 90 cm (2026-12-12): the outer calibration targets are then
+# within 16 deg of the centre, the desktop mount's trackable range. The screen width is a
+# placeholder. Measure both at the chin rest and pass them with --screen-width-cm /
+# --view-distance-cm (R: screen_width_cm / view_distance_cm). px_per_deg uses the actual
+# window surface width, which is also the EyeLink screen_pixel_coords space.
 
 SCREEN_WIDTH_CM_DEFAULT = 53.0
-VIEW_DISTANCE_CM_DEFAULT = 60.0
+VIEW_DISTANCE_CM_DEFAULT = 90.0
 SCREEN_WIDTH_CM = SCREEN_WIDTH_CM_DEFAULT
 VIEW_DISTANCE_CM = VIEW_DISTANCE_CM_DEFAULT
 AOI_PAD_DEG = 1.0
 # The aid banner, the two aircraft (moving), the countdown (top left), the trial counter
 # (top right) and the distance guide cross (left). Padded AOIs never overlap in the
-# response window: the geometry is re-drawn until every pair is apart.
+# response window: the geometry is re-drawn until every pair is apart and both aircraft,
+# with their data blocks, are wholly on the screen.
 AOI_NAMES = ("AID", "AC1", "AC2", "TIMER", "PROGRESS", "GUIDE")
 AOI_SEPARATED_PAIRS = tuple(itertools.combinations(AOI_NAMES, 2))
 AOI_MAX_GEOMETRY_ATTEMPTS = 5000
@@ -1476,7 +1478,9 @@ def build_atc_trial(
     Gaze-friendly constraint: with an AOI layout (aoi_layout or the module
     AOI_LAYOUT set by ATCLabApp), the trial geometry (OOP, speeds, TTMS,
     bearing) is re-drawn until no two padded AOIs overlap at any time in the
-    response window [0, deadline] (AOI_SEPARATED_PAIRS). DOMS, conflict status
+    response window [0, deadline] (AOI_SEPARATED_PAIRS) and both aircraft and
+    their data blocks stay wholly on the screen, so that the callsign and speed
+    can always be read (aircraft_on_screen). DOMS, conflict status
     and the aid label are drawn first and kept, so their distributions (and the
     staircase) are unchanged; the number of re-draws is logged (aoi_rejections).
     """
@@ -1626,10 +1630,11 @@ def build_atc_trial(
             return spec
         spec.aois = compute_trial_aois(spec, layout)
         spec.aoi_rejections = rejections
-        if not enforce_aoi_separation or aois_separated(spec.aois, spec.deadline):
+        if not enforce_aoi_separation or (aois_separated(spec.aois, spec.deadline)
+                                          and aircraft_on_screen(spec.aois, layout.pad_px, spec.deadline)):
             return spec
         rejections += 1
-    raise RuntimeError(f"No trial geometry with separated AOIs in {AOI_MAX_GEOMETRY_ATTEMPTS} attempts "
+    raise RuntimeError(f"No trial geometry with separated AOIs and aircraft on the screen in {AOI_MAX_GEOMETRY_ATTEMPTS} attempts "
                        f"(screen {SCREEN_WIDTH}x{SCREEN_HEIGHT}, AOI pad {layout.pad_px:.1f} px).")
 
 
@@ -2323,6 +2328,19 @@ def moving_rects_overlap(a, b, t0: float, t1: float) -> bool:
 def aois_separated(aois: Dict[str, tuple], deadline: float) -> bool:
     """No two padded AOIs overlap at any time in the response window [0, deadline]."""
     return not any(moving_rects_overlap(aois[p], aois[q], 0.0, float(deadline)) for p, q in AOI_SEPARATED_PAIRS)
+
+
+def aircraft_on_screen(aois: Dict[str, tuple], pad_px: float, deadline: float) -> bool:
+    """Both aircraft with their data blocks (the AOIs without padding) are wholly on the screen
+    over [0, deadline]. They move in straight lines, so the two ends are enough."""
+    for name in ("AC1", "AC2"):
+        x, y, w, h, vx, vy = aois[name]
+        for t in (0.0, float(deadline)):
+            left, top = x + pad_px + vx * t, y + pad_px + vy * t
+            if (left < 0 or top < 0 or left + w - 2 * pad_px > SCREEN_WIDTH
+                    or top + h - 2 * pad_px > SCREEN_HEIGHT):
+                return False
+    return True
 
 
 def aoi_result_fields(trial) -> Dict[str, Any]:
@@ -5183,7 +5201,7 @@ class ATCLabApp:
 
             self.results.append(res)
             self._update_staircase_from_result(trial, res)
-        print(f"[{block_name} part {part}] AOI geometry re-draws: {n_rejections} over {len(self.results)} trials")
+        print(f"[{block_name} part {part}] Trial geometry re-draws: {n_rejections} over {len(self.results)} trials")
 
     # ---------------- Eye tracker: session, blocks, per-launch CSV ----------------
 
@@ -5677,7 +5695,7 @@ def parse_args():
     parser.add_argument("--screen-width-cm", dest="screen_width_cm", type=float, default=SCREEN_WIDTH_CM_DEFAULT,
                         help="Visible width of the task screen in cm (PLACEHOLDER default; measure the lab screen).")
     parser.add_argument("--view-distance-cm", dest="view_distance_cm", type=float, default=VIEW_DISTANCE_CM_DEFAULT,
-                        help="Eye-to-screen distance in cm (PLACEHOLDER default; measure at the chin rest).")
+                        help="Eye-to-screen distance in cm (default 90, the study's distance; measure at the chin rest).")
     parser.add_argument("--show-aois", dest="show_aois", action="store_true", default=False,
                         help="DEVELOPMENT ONLY: draw the padded areas of interest on the trial screen.")
     parser.add_argument("--fullscreen", action="store_true", default=True,

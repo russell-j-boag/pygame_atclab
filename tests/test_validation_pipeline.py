@@ -159,6 +159,10 @@ class PilotChainTests(unittest.TestCase):
             r = rows[65]
             r["aoi_ac1_x"], r["aoi_ac1_y"] = r["aoi_progress_x"], r["aoi_progress_y"]
 
+        def speed_below_the_screen(rows):
+            r = rows[68]           # data block 5 px past the bottom edge (the AOI without its padding)
+            r["aoi_ac2_y"] = str(float(r["screen_height_px"]) + 5 - float(r["aoi_ac2_h"]) + float(r["aoi_pad_px"]))
+
         def moved_guide(rows):
             rows[66]["aoi_guide_x"] = str(float(rows[66]["aoi_guide_x"]) + 1.0)
 
@@ -170,6 +174,7 @@ class PilotChainTests(unittest.TestCase):
                                (drop_trial, "global_trial contiguous"),
                                (overlapping_aoi, "padded AC1 and AC2 never overlap"),
                                (aircraft_over_counter, "padded AC1 and PROGRESS never overlap"),
+                               (speed_below_the_screen, "AC2 and its data block are wholly on the screen"),
                                (moved_guide, "GUIDE AOI identical on every trial of a session"),
                                (message_in_window, "one message (STIM_ONSET) inside each response window")):
             run = self.rscript(ROOT / "tests" / "validate_collated_data.R", self.corrupted(mutate),

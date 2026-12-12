@@ -222,7 +222,7 @@ and connect it to the Host PC with the EyeLink Ethernet cable. Check with
 
 **Screen geometry.** Measure the width of the *visible image* (not the bezel) in
 cm, and the eye-to-screen distance with the chin rest in its data-collection
-position. Pass both to `run_atclab(screen_width_cm = , view_distance_cm = )`. They
+position (the study uses 90 cm). Pass both to `run_atclab(screen_width_cm = , view_distance_cm = )`. They
 set pixels per degree, which sizes the 1° AOI padding; the console prints
 `[GEOMETRY] ... px/deg` at launch and every row records them. The task sends
 `screen_pixel_coords` = the window's pixel size (the `SCALED` surface), so the
@@ -233,8 +233,8 @@ EyeLink and the AOIs share one coordinate space.
 of the first condition a screen asks the participant to call the experimenter; seat them
 at the chin rest and press Enter (no other key continues). The camera-setup screen then
 appears on the task display (grey background): Enter shows the camera image on the
-Display PC, C calibrates (9 points, HV9, spread over 0.93 × 0.92 of the screen at the
-53 cm / 60 cm placeholders so the outer targets reach the timer, trial counter and
+Display PC, C calibrates (9 points, HV9, spread over 0.93 × 0.89 of a
+53 cm wide screen at 90 cm so the outer targets reach the timer, trial counter and
 guide cross), V validates, Esc returns. Check that the tracker holds the eye at the
 corner targets (`BEFORE_DATA_COLLECTION.md`). Aim for a
 validation of **average error < 0.5° and maximum < 1.0°** (recommended, not enforced:

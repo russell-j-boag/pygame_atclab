@@ -54,10 +54,11 @@ measure of effort.
   aircraft `AC1` and `AC2`, `TIMER` (top left), `PROGRESS` (the trial counter, top
   right) and `GUIDE` (the whole distance guide cross, left). The aircraft AOIs move
   with their aircraft. Trial geometry (OOP, speeds, TTMS, bearing) is re-drawn until
-  no two padded AOIs overlap during the response window; DOMS, conflict status and
-  the aid label are drawn first and kept, so their distributions are unchanged.
-  In simulated trials no aircraft came near `TIMER` or `GUIDE`, and about 1 trial in
-  3,000 was re-drawn for `PROGRESS` (default geometry), so these add next to no re-draws.
+  no two padded AOIs overlap during the response window and both aircraft, with their
+  data blocks, stay wholly on the screen, so the speeds can always be read; DOMS,
+  conflict status and the aid label are drawn first and kept, so their distributions
+  are unchanged. At the default geometry a trial takes about 3 re-draws on average,
+  nearly all because of the two aircraft or the aid banner.
   Every trial row logs the AOIs at onset (`aoi_<name>_{x,y,w,h,vx,vy}`) and the
   number of re-draws (`aoi_rejections`). `--show-aois` outlines them
   (development only).
@@ -78,8 +79,8 @@ measure of effort.
   continues), then camera setup + calibration (HV9) + validation (target area widened
   from the EyeLink default 0.88 × 0.83 so the outer targets reach the centre of every
   fixed AOI while staying at least 1° inside the screen edge:
-  `calibration_area_proportion` / `validation_area_proportion` 0.93 × 0.92 at 1920×1080,
-  53 cm / 60 cm, logged per part). The wait screen
+  `calibration_area_proportion` / `validation_area_proportion` 0.93 × 0.89 at 1920×1080,
+  53 cm / 90 cm, logged per part). The wait screen
   appears once per launch, before the first set-up, also in single-block and
   single-part runs; never for `CALIBRATION` or with `--eyetracker none`. Every
   later part starts with an operator screen (C = recalibrate). Every part has a drift check before its
@@ -105,7 +106,7 @@ measure of effort.
 ```r
 source("0-helpers.R")
 run_instructions()                       # instruction slides (incl. eye-tracking slides)
-run_atclab(screen_width_cm = 53, view_distance_cm = 60)   # full session with the EyeLink
+run_atclab(screen_width_cm = 53, view_distance_cm = 90)   # full session with the EyeLink
 run_atclab(pilot = TRUE, eyetracker = "simulated", allow_no_vsync = TRUE)  # Mac pilot
 run_atclab(block = "AUTOMATION1")        # one condition, both parts (uses the latest saved calibration)
 run_atclab(block = "AUTOMATION1", part = 2)  # only its second part, e.g. to resume after a crash

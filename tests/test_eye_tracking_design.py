@@ -15,6 +15,7 @@ import argparse
 import csv
 import importlib.util
 import itertools
+import math
 import os
 from pathlib import Path
 import random
@@ -209,7 +210,7 @@ class AOIGeometryTests(unittest.TestCase):
             rej.append(tr.aoi_rejections)
         self.assertLess(statistics.mean(rej), 10)
 
-    def at_geometry(self, w, h, width_cm=53.0, distance_cm=60.0):
+    def at_geometry(self, w, h, width_cm=53.0, distance_cm=90.0):
         """The task's AOI layout at another screen geometry; the 1280x720 default is restored afterwards."""
         def use(w, h, width_cm, distance_cm):
             task.configure_scaling_from_surface(pygame.Surface((w, h)))
@@ -248,8 +249,8 @@ class AOIGeometryTests(unittest.TestCase):
     def test_every_pair_is_apart_at_lab_geometries(self):
         random.seed(5)
         task.apply_block_settings(next(b for b in task.BLOCKS if b["name"] == "MANUAL"))
-        for geometry in ((1280, 720), (1920, 1080), (1920, 1080, 48.0, 80.0), (1920, 1200, 52.0, 60.0),
-                         (2560, 1440, 60.0, 70.0)):
+        for geometry in ((1280, 720), (1920, 1080), (1920, 1080, 53.0, 60.0), (1920, 1080, 48.0, 80.0),
+                         (1920, 1200, 52.0, 90.0), (2560, 1440, 60.0, 90.0)):
             with self.subTest(geometry=geometry):
                 layout = self.at_geometry(*geometry)
                 for _ in range(40):
@@ -267,8 +268,8 @@ class AOIGeometryTests(unittest.TestCase):
 
     def test_calibration_targets_reach_fixed_aoi_centres_inside_the_edge_margin(self):
         """Per axis: the outer targets reach every fixed AOI centre, >= 1 deg inside the edge, and no wider."""
-        for geometry in ((1280, 720), (1920, 1080), (1920, 1080, 53.0, 93.0), (1920, 1080, 48.0, 80.0),
-                         (1920, 1200, 52.0, 60.0), (2560, 1440, 60.0, 60.0)):
+        for geometry in ((1280, 720), (1920, 1080), (1920, 1080, 53.0, 60.0), (1920, 1080, 48.0, 80.0),
+                         (1920, 1200, 52.0, 90.0), (2560, 1440, 60.0, 60.0)):
             with self.subTest(geometry=geometry):
                 layout = self.at_geometry(*geometry)
                 area = task.calibration_area_proportion()
@@ -283,10 +284,59 @@ class AOIGeometryTests(unittest.TestCase):
                     self.assertTrue(reaches(p) or not inside(round(p + .01, 2)))
                     less = round(p - .01, 2)
                     self.assertTrue(less < default or not reaches(less))
-        self.at_geometry(1920, 1080)                     # the lab placeholder
+        layout = self.at_geometry(1920, 1080)            # 90 cm, placeholder screen width
+        self.assertEqual(task.calibration_area_proportion(), (0.93, 0.89))
+        # Every target is within the desktop mount's trackable range (32 x 25 deg).
+        for half_px, p, limit in zip((960, 540), task.calibration_area_proportion(), (16.0, 12.5)):
+            self.assertLess(math.degrees(math.atan(half_px * p * 53.0 / 1920 / 90.0)), limit)
+        self.at_geometry(1920, 1080, 53.0, 60.0)
         self.assertEqual(task.calibration_area_proportion(), (0.93, 0.92))
         with patch.object(task, "AOI_LAYOUT", None):
             self.assertEqual(task.calibration_area_proportion(), (0.88, 0.83))
+
+    def test_default_distance_is_the_study_distance(self):
+        self.assertEqual((task.SCREEN_WIDTH_CM_DEFAULT, task.VIEW_DISTANCE_CM_DEFAULT), (53.0, 90.0))
+        helpers = (Path(task.__file__).resolve().parents[1] / "0-helpers.R").read_text()
+        self.assertIn("view_distance_cm = 90,", helpers)
+
+    def test_aircraft_text_is_never_cut_off(self):
+        """Every line of both data blocks (the speed is the lowest) and both aircraft are inside the screen
+        from onset to the deadline; without the rule some trials put the speed below the screen."""
+        task.apply_block_settings(next(b for b in task.BLOCKS if b["name"] == "MANUAL"))
+
+        def cut_off(tr, font):
+            offset = task.info_box_offset()
+            screen = pygame.Rect(0, 0, task.SCREEN_WIDTH, task.SCREEN_HEIGHT)
+            for x, y, vx, vy, callsign, speed in (
+                (tr.pos1_start_x, tr.pos1_start_y, tr.vel1_x, tr.vel1_y, tr.callsign1, task.speed_labels(tr)[0]),
+                (tr.pos2_start_x, tr.pos2_start_y, tr.vel2_x, tr.vel2_y, tr.callsign2, task.speed_labels(tr)[1]),
+            ):
+                for t in (0.0, 5.0, 10.0):
+                    px, py = x + vx * t, y + vy * t
+                    lines = task.info_box_lines(callsign, speed)
+                    _, at = task.info_box_layout(font, lines, (px + offset, py - offset))
+                    r = task.CIRCLE_RADIUS
+                    rects = [pygame.Rect(pos, font.size(line)) for line, pos in zip(lines, at)]
+                    rects.append(pygame.Rect(int(px - r), int(py - r), 2 * r, 2 * r))
+                    if not all(screen.contains(rect) for rect in rects):
+                        return True
+            return False
+
+        for w, h in ((1280, 720), (1920, 1080)):
+            layout = self.at_geometry(w, h)
+            for rule in (True, False):
+                with self.subTest(resolution=f"{w}x{h}", rule=rule):
+                    random.seed(17)
+                    with patch.object(task, "aircraft_on_screen",
+                                      task.aircraft_on_screen if rule else lambda *a: True):
+                        trials = [task.build_atc_trial(
+                            x_dim=w, aspect_ratio=h / w, speed_range=(400, 650), ttms_range=(140, 210),
+                            mu_low_start=3, mu_high_start=7, doms_sd=.6) for _ in range(4000)]
+                    n_cut = sum(cut_off(tr, layout.info_font) for tr in trials)
+                    if rule:
+                        self.assertEqual(n_cut, 0)
+                    else:
+                        self.assertGreater(n_cut, 0)     # the check above can fail
 
     def test_aircraft_reaching_the_counter_or_guide_cross_is_redrawn(self):
         random.seed(6)

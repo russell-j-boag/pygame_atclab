@@ -507,6 +507,18 @@ for (pair in pairs) {
   ov <- moving_overlap(all_aoi[[pair[1]]], all_aoi[[pair[2]]], d$deadline_s)
   check_rows(!ov, sprintf("padded %s and %s never overlap in [0, deadline]", pair[1], pair[2]), d)
 }
+# The aircraft and their data blocks (the AOIs without padding) stay on the screen, so the speeds can be read.
+for (name in c("AC1", "AC2")) {
+  a <- all_aoi[[name]]
+  on_screen <- function(t) {
+    left <- a$x + d$aoi_pad_px + a$vx * t
+    top <- a$y + d$aoi_pad_px + a$vy * t
+    left >= -eps & top >= -eps & left + a$w - 2 * d$aoi_pad_px <= d$screen_width_px + eps &
+      top + a$h - 2 * d$aoi_pad_px <= d$screen_height_px + eps
+  }
+  check_rows(on_screen(0) & on_screen(d$deadline_s),
+             sprintf("%s and its data block are wholly on the screen in [0, deadline]", name), d)
+}
 
 # EyeLink calibration / validation targets (atclab.calibration_area_proportion): per axis, the smallest area
 # (to 0.01) whose outer targets reach the centre of every fixed AOI, capped (rounding down) to stay 1 deg

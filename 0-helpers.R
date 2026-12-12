@@ -95,8 +95,9 @@ validate_part <- function(part, block) {
 # cannot. "simulated" runs without pylink or a tracker (Mac pilots; writes a
 # synthetic .asc per part), "dummy" uses pylink's dummy mode, "none" records no
 # gaze. `screen_width_cm` (visible image width) and `view_distance_cm` (eye to
-# screen at the chin rest) set pixels per degree for the AOI padding: MEASURE
-# them in the lab; the defaults (53 / 60 cm) are placeholders.
+# screen at the chin rest) set pixels per degree for the AOI padding. The study's
+# viewing distance is 90 cm (the default); the screen width default (53 cm) is a
+# placeholder. MEASURE both in the lab.
 run_atclab <- function(n_trials         = 20,
                        seed             = NULL,
                        conda_env        = "r-pygame",
@@ -115,7 +116,7 @@ run_atclab <- function(n_trials         = 20,
                        eyetracker       = "eyelink",
                        eyelink_ip       = "100.1.1.1",
                        screen_width_cm  = 53,
-                       view_distance_cm = 60,
+                       view_distance_cm = 90,
                        extra_args       = NULL) {
   stopifnot(file.exists(atclab_script))
   stopifnot(is.numeric(n_trials), length(n_trials) == 1, n_trials > 0)

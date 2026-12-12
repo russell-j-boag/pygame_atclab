@@ -55,16 +55,20 @@ the minimum spacing between regions.
 - **Calibration area:** the task widens the target area so the outer targets reach the centre of
   every fixed gaze region (timer and distance guide cross at the left, trial counter at the top
   right, aid banner at the top), but keeps them at least 1° inside the screen edge:
-  `calibration_area_proportion` and `validation_area_proportion` = 0.93 × 0.92 at 1920×1080 with
-  the 53 cm / 60 cm placeholders (EyeLink default 0.88 × 0.83). **Check on each mount that the
+  `calibration_area_proportion` and `validation_area_proportion` = 0.93 × 0.89 at 1920×1080 with
+  a 53 cm wide screen at 90 cm (EyeLink default 0.88 × 0.83). **Check on each mount that the
   tracker holds the pupil and the corneal reflection at the corner targets.** If it cannot, tell
   the developer before data collection; the area is logged per part in `_EYETRACKING.csv`.
-- **Viewing distance:** SR Research's EyeLink 1000 Plus specifications list a trackable range of
-  32° × 25° for the desktop mount (±16° × ±12.5° from the centre; 60° × 40° for the tower mount).
-  Check the figure for the EyeLink 1000 in its manual. At the placeholders the outer
-  targets are 22° to the left and right, and even the EyeLink default area reaches 21°. On a
-  53 cm wide screen they come within 16° at about 86 cm or further. Settle the viewing distance
-  with this in mind and pass the measured value to the task.
+- **Viewing distance: 90 cm** (decided 2026-12-12; the task default). SR Research's EyeLink 1000
+  Plus specifications list a trackable range of 32° × 25° for the desktop mount (±16° × ±12.5°
+  from the centre; 60° × 40° for the tower mount). Check the figure for the EyeLink 1000 in its
+  manual. On a 53 cm wide screen at 90 cm the outer targets are 15.3° to the left and right and
+  8.4° up and down; at 60 cm they would be 22° to the sides. A wider screen needs a longer distance:
+  above about 55 cm wide, the side targets pass 16° at 90 cm. Set up the chin rest at
+  90 cm, measure the distance from the eye to the screen and pass the measured value to the task.
+- **At 90 cm, also check:** that the aircraft text is easy to read (it looks a third smaller
+  than at 60 cm), and that the camera is at a distance from the eye that its manual allows and does
+  not cover the bottom of the screen.
 - Instruction slide 2 (the first of the two EYE TRACKING slides) says the camera is "below the
   display". That is right for the desktop mount; change the wording if a station uses the tower
   mount.
