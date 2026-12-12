@@ -20,6 +20,7 @@ import statistics
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -130,6 +131,40 @@ class LuminanceTests(unittest.TestCase):
             if hasattr(task, name):
                 c = getattr(task, name)
                 self.assertEqual(len(set(c[:3])), 1, name)
+
+
+class WaitScreenDisplayTests(unittest.TestCase):
+    """The "wait for the experimenter" screen. Between-block screens have no radar disc, so they are
+    about 6% darker than trial frames (outside the +/-2% rule for task frames): this one must match
+    the existing pre-block screen instead."""
+
+    def frame(self, fn, *args):
+        class Shown(Exception):
+            pass
+
+        def flip():
+            raise Shown
+        with patch.object(pygame.display, "flip", flip), self.assertRaises(Shown):
+            fn(self.screen, pygame.time.Clock(), self.font, *args)
+        return mean_luminance(self.screen)
+
+    def test_grey_matches_preblock_screen_and_fits(self):
+        pygame.init()
+        for w, h in RESOLUTIONS:
+            self.screen = pygame.display.set_mode((w, h))
+            task.configure_scaling_from_surface(self.screen)
+            self.font = pygame.font.Font(FONT, max(14, task.ui(24)))
+            ref = self.frame(task.run_preblock_screen, "MANUAL")
+            lum = self.frame(task.run_et_wait_screen)
+            self.assertTrue(is_grey(self.screen))
+            self.assertEqual(tuple(self.screen.get_at((5, 5)))[:3], tuple(task.BG_COLOR))
+            self.assertLess(abs(lum / ref - 1), .01, (w, h))
+            ink = pygame.mask.from_threshold(self.screen, task.BG_COLOR, (1, 1, 1, 255))
+            ink.invert()
+            box = ink.get_bounding_rects()[0].unionall(ink.get_bounding_rects()[1:])
+            margin = task.ui(120)
+            self.assertTrue(self.screen.get_rect().inflate(-2 * margin, -2 * margin).contains(box), (w, h, box))
+            self.assertLessEqual(abs(box.centerx - w // 2), 2)
 
 
 class FakePylink(types.SimpleNamespace):

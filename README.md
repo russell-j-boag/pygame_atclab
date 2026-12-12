@@ -71,8 +71,11 @@ measure of effort.
   tests; writes a synthetic `.asc` per part) or `none`.
 - Session: connect at launch (so a connection problem shows before the staircase),
   then nothing until the staircase is over. Part 1 of the first condition starts
-  with camera setup + calibration (HV9) + validation; every later part starts with
-  an operator screen (C = recalibrate). Every part has a drift check before its
+  with a screen asking the participant to call the experimenter (only Enter
+  continues), then camera setup + calibration (HV9) + validation. The wait screen
+  appears once per launch, before the first set-up, also in single-block and
+  single-part runs; never for `CALIBRATION` or with `--eyetracker none`. Every
+  later part starts with an operator screen (C = recalibrate). Every part has a drift check before its
   first trial. `CALIBRATION` has no EDF and no tracker set-up; its rows have
   `et_mode = none` and the other eye-tracking columns blank.
 - One EDF per part (Host PC name: a letter counting the EDFs of the launch + launch
@@ -174,8 +177,8 @@ SDL_VIDEODRIVER=dummy "$PYTHON_BIN" -m unittest discover -s tests -v
 ```
 
 The tests cover schedules, parts, counterbalancing, AOI geometry, luminance, the
-eye-tracker interface (pylink dummy-mode tests run only where pylink is
-installed), gaze measures on synthetic ASC files, and a simulated pilot session
+eye-tracker interface (including a pilot session through pylink's dummy mode,
+skipped only where pylink is not installed), gaze measures on synthetic ASC files, and a simulated pilot session
 through the whole chain. `python tests/simulate_sessions.py` runs three
 full-length simulated participants (simulated tracker with clock offset and
 drift) and checks every RT against ground truth, every tracker message's time

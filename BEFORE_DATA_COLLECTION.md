@@ -58,11 +58,13 @@ gaze region (aid banner, aircraft info boxes, timer) and the minimum spacing bet
 
 The instructions and the `CALIBRATION` staircase (the "Manual block" to participants) run without
 the chin rest and without recording. When the staircase questions are done, the first condition's
-instructions appear, and the "press any key" screen before that block leads straight to the
-camera set-up. There is no separate "wait for the experimenter" screen, so the experimenter must
-be there by then to seat the participant at the chin rest. `CALIBRATION` rows still record
-`view_distance_cm` and `px_per_deg`, but these describe the chin-rest position, not where the
-participant sat during the staircase.
+instructions and its "press any key" screen appear, then a screen that says "Please let the
+experimenter know you are ready to move to the chin rest." The experimenter seats the participant
+and presses Enter to start the camera set-up. Only Enter continues, so response keys cannot skip
+it. Participants therefore read the first condition's instructions before they move.
+
+`CALIBRATION` rows still record `view_distance_cm` and `px_per_deg`, but these describe the
+chin-rest position, not where the participant sat during the staircase.
 
 ## Two stations
 

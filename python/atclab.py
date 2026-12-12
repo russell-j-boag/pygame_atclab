@@ -5388,9 +5388,23 @@ class ATCLabApp:
             if self.tracker.session_open:
                 self.tracker.close_session()
 
-    def _run_part(self, *, block_name: str, block_order: int, part: int, sizes: List[int]):
-        """One part: EDF + set-up / operator screen + drift check, trials, EDF transfer, part CSV."""
+    def _needs_first_et_setup(self, block_name: str) -> bool:
+        """True if this part starts with the launch's first camera set-up (see _et_start_part)."""
+        return (block_is_eye_tracked(block_name) and self.tracker.mode != "none"
+                and not self._et_calibrated)
+
+    def _run_part(self, *, block_name: str, block_order: int, part: int, sizes: List[int]) -> bool:
+        """One part: EDF + set-up / operator screen + drift check, trials, EDF transfer, part CSV.
+
+        The launch's first camera set-up is preceded by the "wait for the experimenter" screen,
+        shown before the EDF is opened so that quitting there leaves no empty EDF. Returns True
+        if the session was quit on that screen.
+        """
         self.results = []
+        if self._needs_first_et_setup(block_name):
+            res = run_et_wait_screen(self.screen, self.clock, self.font)
+            if isinstance(res, dict) and res.get("quit"):
+                return True
         et_started = self._et_start_part(block_order=block_order, block_name=block_name, part=part)
         self.run_trials(n_trials=sizes[part - 1], block_name=block_name, block_idx=block_order,
                         part=part, part_offset=sum(sizes[:part - 1]))
@@ -5398,12 +5412,15 @@ class ATCLabApp:
         self.save_results_csv(block_order=block_order, block_name=block_name, part=part)
         self.all_results.extend([dict(r) for r in self.results])
         self.block_results.extend([dict(r) for r in self.results])
+        return False
 
     def _run_blocks(self, blocks_to_run):
         """
         Per block: task reminder, block instructions and the pre-block screen (once, before the
         first part run); then its parts back to back, with the BREAK screen between them (each
-        part starts with its own EDF, operator screen and drift check); then, if the launch ran
+        part starts with its own EDF, operator screen and drift check; the launch's first
+        recorded part has the "wait for the experimenter" screen and the camera set-up instead
+        of the operator screen); then, if the launch ran
         the block's last part, the DOMS summary, the end-of-block screen, the post-block sliders
         and (aid blocks) the trust questionnaire, once. Option/Alt+Q ends the current part early
         and the session goes on.
@@ -5432,7 +5449,9 @@ class ATCLabApp:
                     if isinstance(brk, dict) and brk.get("quit"):
                         pygame.quit()
                         return
-                self._run_part(block_name=name, block_order=presented_order, part=part, sizes=sizes)
+                if self._run_part(block_name=name, block_order=presented_order, part=part, sizes=sizes):
+                    pygame.quit()
+                    return
             self.results = list(self.block_results)     # the whole block, for the summary and feedback
 
             did_show_fb = False
@@ -5477,6 +5496,42 @@ def block_condition_label(block_name: str) -> str:
     if acc is None:
         return name
     return "HIGH" if acc == AID_ACCURACY_HIGH else "LOW"
+
+
+ET_WAIT_LINES = (
+    "Eye tracking",
+    "",
+    "Please let the experimenter know you are ready to move to the chin rest.",
+    "",
+    "Experimenter: press ENTER to start the camera set-up.",
+)
+
+
+def run_et_wait_screen(screen, clock, font) -> Dict[str, bool]:
+    """Before the launch's first camera set-up: the participant calls the experimenter, who seats
+    them at the chin rest and presses Enter (main or keypad).
+
+    Only Enter continues, so a participant still tapping response keys cannot skip it: key
+    presses queued from the previous screen are dropped and every other key is ignored
+    (deliberately stricter than run_et_operator_screen). Option/Alt+Q quits, as on the other
+    between-block screens.
+    """
+    pygame.event.clear()
+    while True:
+        clock.tick(FPS)
+        for event in pygame.event.get():
+            if event.type == pygame.KEYDOWN:
+                if is_hard_quit_event(event):
+                    return {"quit": True}
+                if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    return {"quit": False}
+        screen.fill(BG_COLOR)
+        gap = int(font.get_linesize() * 1.5)
+        y0 = SCREEN_HEIGHT // 2 - gap * len(ET_WAIT_LINES) // 2
+        for i, line in enumerate(ET_WAIT_LINES):
+            if line:
+                draw_text(screen, font, line, TEXT_COLOR, (SCREEN_WIDTH // 2, y0 + i * gap))
+        pygame.display.flip()
 
 
 def run_et_operator_screen(screen, clock, font, block_name: str) -> str:

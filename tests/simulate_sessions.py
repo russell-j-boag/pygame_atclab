@@ -382,21 +382,25 @@ def compare_collated(truth, path):
                                  + "; ".join(bad[:10]))
 
 
-def _session_args(pilot):
-    argv = ["atclab.py", "--eyetracker", "simulated"] + (["--pilot"] if pilot else [])
+def _session_args(pilot, eyetracker="simulated"):
+    argv = ["atclab.py", "--eyetracker", eyetracker] + (["--pilot"] if pilot else [])
     with patch.object(sys, "argv", argv):
         return task.parse_args()
 
 
-def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False):
-    """Run one whole session; returns (ground-truth rows, output rows, wall seconds)."""
+def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False, make_tracker=None,
+                    eyetracker="simulated"):
+    """Run one whole session; returns (ground-truth rows, output rows, wall seconds, tracker).
+
+    make_tracker(sim) replaces the simulated tracker (tests drive pylink's dummy mode with it);
+    eyetracker is the --eyetracker mode the task is launched with."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     random.seed(seed * 1000 + int(pid))               # the task's own RNG (trials, schedules)
     rng = random.Random(seed * 7919 + int(pid))       # the simulated participant
     pygame.init()
     task.configure_display_and_scaling(fullscreen=False, requested_w=1920, requested_h=1080)
-    args = _session_args(pilot)
+    args = _session_args(pilot, eyetracker)
     real_flip = pygame.display.flip
     sim = SimParticipant(pid, [], rng, t0=259200.125 + 3600.0 * int(pid),
                          real_draw=None if stub_draw else task.draw_response_frame, real_flip=real_flip)
@@ -411,9 +415,10 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
         # EDF names are derived from it and must be unique, as they are in the lab).
         app.run_ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(time.time() + 3600 * int(pid)))
         # Tracker on its own clock (offset + drift); each message costs send latency on the fake clock.
-        tracker = SimulatedTracker(sim.now, sim.wait, offset_ms=TRACKER_OFFSET_MS + 1000.0 * int(pid),
-                                   drift_ppm=TRACKER_DRIFT_PPM, seed=seed * 31 + int(pid),
-                                   send_latency_s=TRACKER_SEND_LATENCY_S, advance_fn=sim.wait)
+        tracker = make_tracker(sim) if make_tracker is not None else \
+            SimulatedTracker(sim.now, sim.wait, offset_ms=TRACKER_OFFSET_MS + 1000.0 * int(pid),
+                             drift_ppm=TRACKER_DRIFT_PPM, seed=seed * 31 + int(pid),
+                             send_latency_s=TRACKER_SEND_LATENCY_S, advance_fn=sim.wait)
         app.tracker = tracker
         n_total = sum(app._block_n_trials(b) for b in task.BLOCKS)
         sim.labels = assign_edge_cases(n_total, rng)
@@ -450,6 +455,24 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
             flow.append(("operator", sim.block, sim.part, sim.t))
             return "continue"
 
+        orig_et_wait = task.run_et_wait_screen
+
+        def et_wait_screen(*a, **k):
+            """The real screen: stray D / J / Space presses are ignored, then Enter is pressed."""
+            assert not sim.active, "wait screen shown while the response queue is running"
+            t0 = sim.t
+            flow.append(("et_wait", sim.block, sim.part, sim.t))
+            presses = [pygame.K_d, pygame.K_j, pygame.K_SPACE, pygame.K_RETURN]
+
+            def get(*_a, **_k):
+                sim.wait(5.0)
+                return [pygame.event.Event(pygame.KEYDOWN, key=presses.pop(0), mod=0, unicode="")]
+
+            with patch.object(pygame.event, "get", get):
+                out = orig_et_wait(*a, **k)
+            assert not presses and sim.t - t0 >= 20.0, f"wait screen left before Enter ({presses})"
+            return out
+
         fake_time = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")})
         fake_time.perf_counter = sim.now
         for name, value in (
@@ -457,6 +480,7 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
             ("run_pretrial_fixation", sim.show_fixation),
             ("run_intertrial_screen", sim.show_feedback),
             ("run_et_operator_screen", operator_screen),
+            ("run_et_wait_screen", et_wait_screen),
             ("run_break_screen", break_screen),
             ("time", fake_time),
             ("PsychtoolboxKeyboard", lambda *a, **k: sim),
@@ -569,7 +593,8 @@ def check_tracker_messages(truth, rows, tracker):
 def check_session_structure(pid, rows, tracker, output_dir, *, pilot):
     """Blocks and parts in the allocated order, back to back; per-part sizes; no tracker activity
     and no EDF during CALIBRATION; one EDF, tracker row and drift check per main-block part;
-    the first set-up at part 1 of the first condition; BREAK screens between parts."""
+    the first set-up at part 1 of the first condition, right after the one "wait for the
+    experimenter" screen; BREAK screens between parts."""
     fails = []
     alloc = task.counterbalance_allocation_for_participant(pid)
     blocks = {str(b["name"]).upper(): b for b in task.BLOCKS}
@@ -634,8 +659,13 @@ def check_session_structure(pid, rows, tracker, output_dir, *, pilot):
     operator = [(b, p) for kind, b, p, t in flow if kind == "operator"]
     if len(operator) != len(tracked) - 1:
         fails.append(f"{len(operator)} operator screens for {len(tracked) - 1} later recorded parts")
+    waits = [(b, p, t) for kind, b, p, t in flow if kind == "et_wait"]
+    first_edf = next(t0 for name, t0, _ in tracker.blocking_log if name == "open_block_file")
+    if [(b, p) for b, p, _ in waits] != [tracked[0]] or not waits[0][2] < first_edf <= first_cal:
+        fails.append(f"wait screens {waits}: not exactly one, at {tracked[0]} before its EDF and set-up")
     return fails, dict(parts=[f"{b}:{p}:{n}" for b, p, n in expected], tracker_rows=len(et_rows),
-                       edf_host_names=hosts, break_screens=len(breaks), operator_screens=len(operator))
+                       edf_host_names=hosts, break_screens=len(breaks), operator_screens=len(operator),
+                       wait_screens=len(waits))
 
 
 def check_placement(truth, rows, tracker):
@@ -798,6 +828,7 @@ def simulate(participants=DEFAULT_PARTICIPANTS, outdir=None, *, pilot=False, see
         for pid, st in structure.items():
             print(f"[STRUCTURE] p{pid}: {len(st['parts'])} parts, {st['tracker_rows']} recorded "
                   f"(EDFs {', '.join(st['edf_host_names'])}), {st['break_screens']} BREAK screens, "
+                  f"{st['wait_screens']} wait screen, "
                   f"{st['operator_screens']} operator screens")
         for line in failures[:20] + msg_failures[:20] + structure_failures[:20]:
             print("[MISMATCH]", line)

@@ -230,8 +230,9 @@ EyeLink and the AOIs share one coordinate space.
 
 **Calibration and validation.** The task connects to the tracker at launch, but the
 `CALIBRATION` staircase is not recorded and needs no set-up or chin rest. Before part 1
-of the first condition, with the participant now at the chin rest, the camera-setup
-screen appears on the task display (grey background): Enter shows the camera image on the
+of the first condition a screen asks the participant to call the experimenter; seat them
+at the chin rest and press Enter (no other key continues). The camera-setup screen then
+appears on the task display (grey background): Enter shows the camera image on the
 Display PC, C calibrates (9 points, HV9), V validates, Esc returns. Aim for a
 validation of **average error < 0.5° and maximum < 1.0°** (recommended, not enforced:
 the result is logged in `_EYETRACKING.csv` and printed by the validator). Before

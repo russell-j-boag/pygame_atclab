@@ -1,7 +1,8 @@
 """Eye-tracking ATC design: exact schedules (per part), counterbalancing (original
 allocation), parts (back to back, a BREAK screen between them, one EDF each), the
 untracked CALIBRATION block, the first tracker set-up at part 1 of the first
-condition, single-block / single-part runs, pilot scaling, AOI-constrained trial
+condition and the "wait for the experimenter" screen before it, a pilot session through
+pylink's dummy mode (where pylink is installed), single-block / single-part runs, pilot scaling, AOI-constrained trial
 geometry, and block/session integration with a fake timing backend and the
 simulated eye tracker.
 
@@ -37,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pygame
 import response_timing as rt
 import atclab as task
-from eyetracker import SimulatedTracker
+from eyetracker import NullTracker, PylinkTracker, SimulatedTracker
 from test_response_timing import FakeTiming
 
 FONT = str(ROOT / "python" / "fonts" / "Roboto-Light.ttf")
@@ -280,6 +281,7 @@ def harness_patches(stack, timing):
         ("draw_aid_banner_top_center", lambda *a, **k: None),
         ("run_et_operator_screen", lambda *a, **k: "continue"),
         ("run_break_screen", lambda *a, **k: {"quit": False}),
+        ("run_et_wait_screen", lambda *a, **k: {"quit": False}),
         ("time", fake_time),
     ):
         stack.enter_context(patch.object(task, name, value))
@@ -502,14 +504,14 @@ class SessionFlowTests(unittest.TestCase):
     def setUpClass(cls):
         pygame.init()
 
-    def run_flow(self, pid, *, pilot, block=None, part=None):
+    def run_flow(self, pid, *, pilot, block=None, part=None, make_tracker=FlowTracker, wait_quit=False):
         log = []
         timing = AutoResponder(policy="truth")
         app = bare_app(timing, pid=pid, pilot=pilot)
         app.counterbalance = None
         app.participant_id = None
         app.args.block, app.args.part = block, part
-        app.tracker = FlowTracker(log, timing)
+        app.tracker = make_tracker(log, timing)
 
         def fake_build(**kw):
             aid = kw.get("aid_correct")
@@ -545,6 +547,7 @@ class SessionFlowTests(unittest.TestCase):
                 ("run_preblock_screen", logger("preblock", {"quit": False}, with_name=True)),
                 ("run_break_screen", logger("break", {"quit": False})),
                 ("run_et_operator_screen", logger("operator", "continue")),
+                ("run_et_wait_screen", logger("et_wait", {"quit": wait_quit})),
                 ("show_block_feedback", logger("feedback", None, with_name=True)),
                 ("run_postblock_slider_questions", logger("sliders", item, with_name=True)),
                 ("run_questionnaire_intro_screen", logger("trust_intro", {"quit": False})),
@@ -584,6 +587,7 @@ class SessionFlowTests(unittest.TestCase):
                 ev.append(("break",))
             if tracked:
                 tag = f"_P{part}" if len(sizes) > 1 else ""
+                ev += [("et_wait",)] if first_recorded else []
                 ev += [("edf_open", f"b{k:02d}_{name}{tag}.edf"),
                        ("calibrate",) if first_recorded else ("operator",), ("drift",)]
                 first_recorded = False
@@ -617,6 +621,10 @@ class SessionFlowTests(unittest.TestCase):
                     self.assertEqual(flow[first_edf], ("edf_open", f"b02_{order[1]}_P1.edf"))
                     self.assertEqual(flow[first_edf + 1], ("calibrate",))
                     self.assertEqual(flow.count(("calibrate",)), 1)
+                    # The "wait for the experimenter" screen: once, after the pre-block screen and
+                    # right before the first set-up (and its EDF).
+                    self.assertEqual(flow.count(("et_wait",)), 1)
+                    self.assertEqual(flow[first_edf - 2:first_edf], [("preblock", order[1]), ("et_wait",)])
                     self.assertLess(flow.index(("trials", "CALIBRATION", 1, 40 if pilot else 300, "none")), first_edf)
                     self.assertFalse(any(line.startswith("TRIALID B1") for _, line in app.tracker.messages))
                     self.assertEqual(len(app.tracker.hosts), 6)
@@ -657,6 +665,25 @@ class SessionFlowTests(unittest.TestCase):
                 self.assertEqual([r["block_trial_idx"] for r in rows],
                                  list(range(offset + 1, offset + sum(sizes[p - 1] for p in parts) + 1)))
                 self.assertEqual({r["block_idx"] for r in rows}, {1})
+                self.assertEqual(flow.count(("et_wait",)), int(task.block_is_eye_tracked(name)))
+
+    def test_no_wait_screen_without_a_tracker(self):
+        for block in (None, "MANUAL"):
+            app, flow, files = self.run_flow(3, pilot=True, block=block,
+                                             make_tracker=lambda log, timing: NullTracker(timing.now, timing.wait))
+            self.assertNotIn(("et_wait",), flow)
+            self.assertNotIn(("operator",), flow)
+            self.assertEqual({r["et_mode"] for r in app.all_results}, {"none"})
+            self.assertEqual(flow[-1], ("end",))
+
+    def test_quitting_the_wait_screen_ends_the_session_without_an_edf(self):
+        app, flow, files = self.run_flow(3, pilot=True, wait_quit=True)
+        self.assertEqual(flow[-1], ("et_wait",))
+        for event in ("calibrate", "edf_open", "end"):
+            self.assertNotIn(event, [e[0] for e in flow])
+        self.assertFalse(app.tracker.session_open)
+        self.assertEqual({r["block"] for r in app.all_results}, {"CALIBRATION"})
+        self.assertTrue(any(f.endswith("_b01_CALIBRATION.csv") for f in files))   # the staircase is kept
 
     def test_invalid_part_requests_stop_before_anything_runs(self):
         for block, part in ((None, 1), ("CALIBRATION", 1), ("MANUAL", 3), ("MANUAL", 0)):
@@ -664,6 +691,144 @@ class SessionFlowTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm:
                     self.run_flow(3, pilot=True, block=block, part=part)
                 self.assertIn("--part", str(cm.exception))
+
+
+class WaitScreenTests(unittest.TestCase):
+    """The real run_et_wait_screen on the real pygame event queue (dummy driver)."""
+
+    def setUp(self):
+        pygame.init()
+        self.screen = pygame.display.set_mode((1280, 720))
+        self.font = pygame.font.Font(FONT, 24)
+        pygame.event.clear()
+
+    def show(self, *frames, queued=()):
+        """Run the screen; frames[k] = keys pressed during frame k. Returns (result, frames shown).
+        Raises TimeoutError if it is still showing after the last frame."""
+        def press(key):
+            key, mod = key if isinstance(key, tuple) else (key, 0)
+            pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=key, mod=mod, unicode=""))
+        for key in queued:
+            press(key)
+        shown = []
+
+        def tick(_fps):
+            if len(shown) >= len(frames):
+                raise TimeoutError
+            for key in frames[len(shown)]:
+                press(key)
+            shown.append(1)
+        return task.run_et_wait_screen(self.screen, types.SimpleNamespace(tick=tick), self.font), len(shown)
+
+    def test_text(self):
+        self.assertEqual(task.ET_WAIT_LINES, (
+            "Eye tracking", "",
+            "Please let the experimenter know you are ready to move to the chin rest.", "",
+            "Experimenter: press ENTER to start the camera set-up."))
+
+    def test_only_enter_continues(self):
+        others = [pygame.K_d, pygame.K_j, pygame.K_SPACE, pygame.K_c, pygame.K_ESCAPE, pygame.K_q, pygame.K_9]
+        for enter in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            result, n = self.show(*[[k] for k in others], [], [enter])
+            self.assertEqual((result, n), ({"quit": False}, len(others) + 2))
+        for key in others:
+            with self.subTest(pygame.key.name(key)), self.assertRaises(TimeoutError):
+                self.show([key], [key], [])
+
+    def test_key_presses_from_the_previous_screen_are_dropped(self):
+        with self.assertRaises(TimeoutError):
+            self.show([], [], queued=[pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_d])
+        result, n = self.show([], [pygame.K_RETURN], queued=[pygame.K_RETURN])
+        self.assertEqual((result, n), ({"quit": False}, 2))
+
+    def test_hard_quit(self):
+        self.assertEqual(self.show([(pygame.K_q, pygame.KMOD_LALT)]), ({"quit": True}, 1))
+
+
+@unittest.skipUnless(importlib.util.find_spec("pylink"), "SR Research pylink not installed in this Python")
+class PylinkDummySessionTests(unittest.TestCase):
+    """A whole pilot session through the real pylink in dummy mode (pylink.EyeLink(None); no Host PC):
+    the calls that reach pylink, in order."""
+
+    def test_pilot_session_call_order(self):
+        import pylink
+        import simulate_sessions as sim_mod
+        calls = []
+
+        class Recorder:
+            """The real dummy EyeLink, logging every call."""
+            def __init__(self, el):
+                self._el = el
+
+            def __getattr__(self, name):
+                fn = getattr(self._el, name)
+
+                def call(*a):
+                    calls.append((name, *a))
+                    return fn(*a)
+                return call
+
+        class Module:
+            """pylink with EyeLink() recorded; everything else is the real module."""
+            EyeLink = staticmethod(lambda *a: Recorder(pylink.EyeLink(*a)))
+
+            def __getattr__(self, name):
+                return getattr(pylink, name)
+
+        with tempfile.TemporaryDirectory() as td:
+            truth, rows, _, tracker = sim_mod.run_participant(
+                6, td, pilot=True, seed=11, stub_draw=True, eyetracker="dummy",
+                make_tracker=lambda sim: PylinkTracker("dummy", clock_fn=sim.now, wait_fn=sim.wait,
+                                                       pylink_module=Module()))
+            with next(Path(td).glob("*_EYETRACKING.csv")).open(newline="") as f:
+                et = list(csv.DictReader(f))
+            dest = Path(td) / "collated"
+            if shutil.which("Rscript"):
+                for script, args in (("collate_data.R", [td, str(dest), "--include-pilot"]),
+                                     ("tests/validate_collated_data.R",
+                                      [str(dest), "--allow-dummy-display", "--expect-pilot"])):
+                    run = subprocess.run(["Rscript", str(ROOT / script), *args], cwd=str(ROOT),
+                                         capture_output=True, text=True, timeout=300)
+                    self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-2000:])
+        self.assertEqual(sim_mod.compare_rows(truth, rows)[0], [])
+        order = list(task.counterbalance_allocation_for_participant(6)["block_order"])
+        parts = [(b, p) for b in order for p in (1, 2)]
+
+        # Task-level order: screens and tracker set-up around each part.
+        flow = [e[:3] for e in tracker.flow if e[0] != "part_end"]
+        expected = [("part", "CALIBRATION", 1)]
+        for k, (b, p) in enumerate(parts):
+            if p == 2:
+                expected.append(("break", b, 1))
+            expected += [("part", b, p), ("et_wait" if k == 0 else "operator", b, p)]
+        self.assertEqual(flow, expected)
+        per_part = ["open_block_file"] + ["start_recording", "stop_recording"] * 20 + ["close_and_transfer"]
+        self.assertEqual([n for n, _, _ in tracker.blocking_log],
+                         ["open_session", "open_block_file", "calibrate", *per_part[1:], *per_part * 5,
+                          "close_session"])
+        self.assertEqual(tracker.window_violations, [])
+
+        # What reached pylink: nothing recorded or messaged before the first condition's EDF.
+        names = [c[0] for c in calls]
+        first_edf = names.index("openDataFile")
+        before = [c for c in calls[:first_edf] if c[0] in ("sendMessage", "startRecording", "doTrackerSetup")]
+        self.assertEqual([c[1].split()[0] for c in before], ["DISPLAY_COORDS"])      # the connection's set-up
+        edf = [c for c in calls if c[0] in ("openDataFile", "closeDataFile", "receiveDataFile")]
+        hosts = [r["edf_host_name"] for r in et]
+        self.assertEqual([c[0] for c in edf], ["openDataFile", "closeDataFile", "receiveDataFile"] * 6)
+        self.assertEqual([c[1] for c in edf if c[0] == "openDataFile"], hosts)
+        self.assertEqual(len(set(hosts)), 6)
+        starts = [c[1] for c in calls if c[0] == "sendMessage" and c[1].startswith("BLOCK_START")]
+        self.assertEqual(starts, [f"BLOCK_START {b} {order.index(b) + 2} PART {p}" for b, p in parts])
+        self.assertEqual((names.count("startRecording"), names.count("stopRecording")), (120, 120))
+        self.assertEqual(names[-1], "close")
+
+        # Files: six tracker rows in order, none for CALIBRATION; rows say dummy / none.
+        self.assertEqual([(r["block"], int(r["part"])) for r in et], parts)
+        self.assertEqual({(r["drift_check_status"], r["edf_transfer_status"]) for r in et},
+                         {("dummy", "dummy_no_file")})
+        self.assertEqual({(r["block"] == "CALIBRATION", r["et_mode"]) for r in rows},
+                         {(True, "none"), (False, "dummy")})
 
 
 class SessionIntegrationTests(unittest.TestCase):
