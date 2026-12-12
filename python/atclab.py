@@ -66,7 +66,7 @@ DOMS_EPS_NM = 1e-6       # small buffer to avoid 5nm exactly
 # Calibration (unaided DOMS-gap staircase targeting 80%) is followed by four
 # aided blocks. The aid is 80% accurate in every aided block; the blocks differ
 # only in the trial-wise confidence the aid displays:
-#   AID_NOCONF  - no confidence information (masked bar, "##%")
+#   AID_NOCONF  - no confidence information (no confidence row: the aid label only)
 #   AID_ALIGNED - confidence mean 80% (matches the aid's true accuracy)
 #   AID_OVER    - confidence mean 95% (overconfident)
 #   AID_UNDER   - confidence mean 65% (underconfident)
@@ -240,7 +240,7 @@ _CONFIDENCE_HIDDEN_SLIDE = {
     "title": "",
     "body": (
         "In this block, the automation will not show how confident it is. "
-        "The bar below the recommendation will stay empty and display '##%'. You should ignore it."
+        "Only its recommendation will appear."
     ),
 }
 
@@ -303,7 +303,7 @@ CONF_BAR_LABEL_GAP_BASE = 12    # horizontal gap between label/bar/number
 CONF_BAR_OUTLINE_COLOR = (230, 230, 230)
 CONF_BAR_FILL_COLOR = (190, 190, 190)
 CONF_BAR_TRACK_COLOR = (45, 45, 45)
-CONF_BAR_MASKED_TEXT = "##%"
+CONF_BAR_WIDEST_VALUE_TEXT = "100%"  # banner clearance reserves room for this value text
 
 # Aid banner position, and the clearance every trial's aircraft keep from it
 # (see aid_banner_clear_rect / trial_clears_banner)
@@ -2228,21 +2228,24 @@ def draw_info_box(screen, font, callsign, speed_text, top_left,
 def confidence_display_state(trial: Optional["TrialSpec"] = None,
                              condition: Optional[str] = None) -> Dict[str, Any]:
     """
-    What the confidence row should show for a trial under a block condition:
-      {"draw": bool, "masked": bool, "confidence": Optional[int]}
-    No row is drawn outside aided blocks (condition None).
+    What the confidence row under the aid label shows for a trial under a block
+    condition: {"draw": bool, "confidence": Optional[int]}.
+
+    No row is drawn outside aided blocks (condition None) or in a condition that
+    does not show confidence (AID_NOCONF): the banner is then 'AID JUDGES:' and
+    the aid label only. A trial in a confidence-shown condition always has a
+    value (build_block_schedule); one without a value raises ValueError rather
+    than drawing a row that could be misread as a confidence level.
     """
     cond = condition if condition is not None else (
         getattr(trial, "confidence_condition", None) if trial is not None else None
     )
-    if cond is None or cond not in CONFIDENCE_CONDITIONS:
-        return {"draw": False, "masked": False, "confidence": None}
-    if not CONFIDENCE_CONDITIONS[cond]["shown"]:
-        return {"draw": True, "masked": True, "confidence": None}
+    if cond is None or cond not in CONFIDENCE_CONDITIONS or not CONFIDENCE_CONDITIONS[cond]["shown"]:
+        return {"draw": False, "confidence": None}
     conf = getattr(trial, "aid_confidence", None) if trial is not None else None
     if conf is None:
-        return {"draw": True, "masked": True, "confidence": None}
-    return {"draw": True, "masked": False, "confidence": int(conf)}
+        raise ValueError(f"Confidence condition {cond!r} shows confidence, but the trial has no aid_confidence.")
+    return {"draw": True, "confidence": int(conf)}
 
 
 def confidence_bar_layout(font, *, center_x: int, top: int, value_text: str, scale=None):
@@ -2266,24 +2269,18 @@ def confidence_bar_layout(font, *, center_x: int, top: int, value_text: str, sca
 
 
 def draw_confidence_bar(screen, font, *, center_x: int, top: int,
-                        confidence: Optional[float] = None, masked: bool = False,
-                        scale=None, fg=TEXT_COLOR) -> pygame.Rect:
+                        confidence: float, scale=None, fg=TEXT_COLOR) -> pygame.Rect:
     """
     Draw one row: 'CONFIDENCE' [bar filled from 50% to 100%] '87%'.
-    masked=True draws the empty outline with '##%'. The bar is centred on
-    center_x; returns the bounding rect of the whole row.
+    The bar is centred on center_x; returns the bounding rect of the whole row.
     """
     if scale is None:
         scale = ui
     outline_w = max(1, scale(2))
 
-    if masked or confidence is None:
-        value_text = CONF_BAR_MASKED_TEXT
-        frac = 0.0
-    else:
-        value = float(clamp(float(confidence), 50.0, 100.0))
-        value_text = f"{int(round(float(confidence)))}%"
-        frac = (value - 50.0) / 50.0
+    value = float(clamp(float(confidence), 50.0, 100.0))
+    value_text = f"{int(round(float(confidence)))}%"
+    frac = (value - 50.0) / 50.0
 
     label_rect, bar_rect, value_rect = confidence_bar_layout(
         font, center_x=center_x, top=top, value_text=value_text, scale=scale)
@@ -2355,8 +2352,7 @@ def draw_aid_banner_top_center(screen,
             small_font,
             center_x=SCREEN_WIDTH // 2,
             top=rect2.bottom + ui(CONF_BAR_GAP_BASE),
-            confidence=confidence_state.get("confidence"),
-            masked=bool(confidence_state.get("masked")),
+            confidence=confidence_state["confidence"],
             fg=fg,
         )
         bottom = row.bottom
@@ -2391,16 +2387,16 @@ def aid_banner_clear_rect(layout: BannerClearLayout) -> pygame.Rect:
     Banner region the aircraft keep clear of: 'AID JUDGES:', the widest aid
     label and the confidence row (at its widest value), at their drawn
     positions. It is the same in every block, including blocks that show no
-    banner or no confidence row, so the geometry distribution does not differ
-    between blocks.
+    banner (CALIBRATION) or no confidence row (AID_NOCONF), so the geometry
+    distribution does not differ between blocks.
     """
     rects = []
     for label in ("CONFLICT", "NON-CONF"):
         r1, r2 = aid_banner_rects(layout.aid_label_font, layout.aid_font, label, ui(AID_BANNER_Y_BASE))
         rects += [r1, r2]
-        for value_text in (CONF_BAR_MASKED_TEXT, "100%"):
-            rects += confidence_bar_layout(layout.aid_label_font, center_x=SCREEN_WIDTH // 2,
-                                           top=r2.bottom + ui(CONF_BAR_GAP_BASE), value_text=value_text)
+        rects += confidence_bar_layout(layout.aid_label_font, center_x=SCREEN_WIDTH // 2,
+                                       top=r2.bottom + ui(CONF_BAR_GAP_BASE),
+                                       value_text=CONF_BAR_WIDEST_VALUE_TEXT)
     return rects[0].unionall(rects[1:])
 
 
@@ -4284,7 +4280,7 @@ def draw_response_frame(screen, font, info_font, trial, trial_idx, total_trials,
 
     # --- Aid banner (top-centre) ---
     if AUTOMATION_ON and (trial.automation is not None) and (elapsed >= auto_delay):
-        # Aided blocks: label plus confidence row (bar + number, or masked)
+        # Aided blocks: label, plus the confidence row (bar + number) when the block shows confidence
         draw_aid_banner_top_center(
             screen,
             small_font=aid_label_font,

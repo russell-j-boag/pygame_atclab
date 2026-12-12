@@ -10,7 +10,7 @@ accurate aid gives a recommendation, plus a confidence display in some blocks.
 | Block | Trials | Aid | Confidence display |
 |---|---|---|---|
 | `CALIBRATION` | 300 | none | none (staircase to 80% accuracy) |
-| `AID_NOCONF` | 375 | 80% | masked bar with `##%` |
+| `AID_NOCONF` | 375 | 80% | none (the aid label only, no confidence row) |
 | `AID_ALIGNED` | 375 | 80% | bar + number, mean 80% (matches aid accuracy) |
 | `AID_OVER` | 375 | 80% | bar + number, mean 95% (overconfident) |
 | `AID_UNDER` | 375 | 80% | bar + number, mean 65% (underconfident) |

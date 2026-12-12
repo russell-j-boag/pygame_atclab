@@ -7,6 +7,7 @@ No native input and no study outputs are touched (all writes go to temp dirs).
 from contextlib import ExitStack
 import argparse
 import csv
+import dataclasses
 import itertools
 import os
 from pathlib import Path
@@ -121,11 +122,102 @@ class ConfidenceTests(unittest.TestCase):
 
     def test_display_state(self):
         t = types.SimpleNamespace(aid_confidence=87, confidence_condition="aligned")
-        self.assertEqual(task.confidence_display_state(t), {"draw": True, "masked": False, "confidence": 87})
+        self.assertEqual(task.confidence_display_state(t), {"draw": True, "confidence": 87})
+        # AID_NOCONF draws no confidence row at all (an empty bar would read as 50%).
         t = types.SimpleNamespace(aid_confidence=None, confidence_condition="none")
-        self.assertEqual(task.confidence_display_state(t), {"draw": True, "masked": True, "confidence": None})
+        self.assertEqual(task.confidence_display_state(t), {"draw": False, "confidence": None})
         t = types.SimpleNamespace(aid_confidence=None, confidence_condition=None)
-        self.assertFalse(task.confidence_display_state(t)["draw"])
+        self.assertEqual(task.confidence_display_state(t), {"draw": False, "confidence": None})
+        # A shown condition without a value is a schedule error, not an empty row.
+        t = types.SimpleNamespace(aid_confidence=None, confidence_condition="over")
+        with self.assertRaises(ValueError):
+            task.confidence_display_state(t)
+
+
+class ConfidenceRowFrameTests(unittest.TestCase):
+    """Trial frames: a confidence row under the aid label in the three shown
+    conditions, and none at all in AID_NOCONF."""
+
+    @classmethod
+    def setUpClass(cls):
+        pygame.init()
+        font_path = str(ROOT / "python" / "fonts" / "Roboto-Light.ttf")
+        cls.font = pygame.font.Font(font_path, max(14, task.ui(24)))
+        cls.info_font = pygame.font.Font(font_path, max(10, task.ui(16)))
+        cls.aid_label_font = pygame.font.Font(font_path, max(12, task.ui(20)))
+        cls.aid_font = pygame.font.Font(font_path, max(18, task.ui(32)))
+        cls.aid_font.set_bold(True)
+
+    @classmethod
+    def tearDownClass(cls):
+        pygame.quit()
+
+    def base_trial(self):
+        """One aided-block trial whose aircraft keep clear of the banner, as in the task."""
+        layout = task.BannerClearLayout(self.info_font, self.aid_label_font, self.aid_font,
+                                        float(task.ui(task.BANNER_CLEAR_PAD_BASE)))
+        state = random.getstate()
+        random.seed(20270301)
+        try:
+            return task.build_atc_trial(
+                x_dim=task.SCREEN_WIDTH, aspect_ratio=task.SCREEN_HEIGHT / task.SCREEN_WIDTH,
+                speed_range=(400, 650), ttms_range=(140, 210), default_deadline=task.DEADLINE_SEC,
+                is_conflict_target=True, aid_correct=True, banner_layout=layout)
+        finally:
+            random.setstate(state)
+
+    def frames(self, trial, draw):
+        """(frame with the aid banner, the same frame without it)."""
+        shown, hidden = (pygame.Surface((task.SCREEN_WIDTH, task.SCREEN_HEIGHT)) for _ in range(2))
+        draw(shown, trial, show_aid=True)
+        draw(hidden, trial, show_aid=False)
+        return shown, hidden
+
+    def draw_live(self, surface, trial, show_aid):
+        task.draw_response_frame(surface, self.font, self.info_font, trial, 41, 375, .5,
+                                 0.0 if show_aid else float("inf"), False,
+                                 self.aid_label_font, self.aid_font)
+
+    def draw_screenshot(self, surface, trial, show_aid):
+        task.draw_trial_frame_state(surface, self.font, self.info_font, trial, trial_idx=41,
+                                    total_trials=375, elapsed=.5, aid_label_font=self.aid_label_font,
+                                    aid_font=self.aid_font, show_automation=show_aid)
+
+    def test_confidence_row_only_in_shown_conditions(self):
+        label = "CONFLICT"
+        _, label_rect = task.aid_banner_rects(self.aid_label_font, self.aid_font, label,
+                                              task.ui(task.AID_BANNER_Y_BASE))
+        below = pygame.Rect(0, label_rect.bottom, task.SCREEN_WIDTH, task.SCREEN_HEIGHT - label_rect.bottom)
+        conf_label_rect, bar_rect, _ = task.confidence_bar_layout(
+            self.aid_label_font, center_x=task.SCREEN_WIDTH // 2,
+            top=label_rect.bottom + task.ui(task.CONF_BAR_GAP_BASE), value_text="100%")
+
+        def pixels(surface, rect):
+            return pygame.image.tobytes(surface.subsurface(rect), "RGB")
+
+        with ExitStack() as stack:
+            for name, value in (("AUTOMATION_ON", True), ("AUTOMATION_IN_INFOBOX", False),
+                                ("MASKED_AID_BANNER_ON", False)):
+                stack.enter_context(patch.object(task, name, value))
+            base = self.base_trial()
+            for block, cond in task.CONFIDENCE_CONDITION_BY_BLOCK.items():
+                shown_cond = task.CONFIDENCE_CONDITIONS[cond]["shown"]
+                trial = dataclasses.replace(base, automation=label, auto_delay=0.0,
+                                            aid_confidence=87 if shown_cond else None,
+                                            confidence_condition=cond)
+                for draw in (self.draw_live, self.draw_screenshot):
+                    with self.subTest(block=block, draw=draw.__name__):
+                        with_aid, without_aid = self.frames(trial, draw)
+                        # The aid label is drawn in every aided block.
+                        self.assertNotEqual(pixels(with_aid, label_rect), pixels(without_aid, label_rect))
+                        if shown_cond:
+                            # 'CONFIDENCE' label and bar below the aid label.
+                            self.assertNotEqual(pixels(with_aid, conf_label_rect),
+                                                pixels(without_aid, conf_label_rect))
+                            self.assertNotEqual(pixels(with_aid, bar_rect), pixels(without_aid, bar_rect))
+                        else:
+                            # Nothing at all is drawn below the aid label.
+                            self.assertEqual(pixels(with_aid, below), pixels(without_aid, below))
 
 
 class CounterbalanceTests(unittest.TestCase):

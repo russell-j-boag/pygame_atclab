@@ -269,9 +269,8 @@ SLIDES = [
         "hide_title": True,
         "body": (
             "In other blocks, the automation will not\n"
-            "show its confidence. The bar will stay\n"
-            "empty and display '##%'. You should\n"
-            "ignore it in those blocks"
+            "show its confidence. Only its\n"
+            "recommendation will appear"
         ),
         "automation_label": "CONFLICT",
         "confidence": None,
@@ -520,7 +519,7 @@ EXAMPLE_AID_LABEL = "CONFLICT"
 def draw_aid_banner_custom(surface, label, y, confidence_state=None):
     """
     Aid banner as in the task. confidence_state (see task.confidence_display_state)
-    adds the confidence row: {"draw": True, "masked": bool, "confidence": int|None}.
+    adds the confidence row when it has {"draw": True, "confidence": int}.
     """
     label_up = str(label).upper()
     task.draw_aid_banner_top_center(
@@ -545,8 +544,7 @@ def draw_aid_banner_custom(surface, label, y, confidence_state=None):
             aid_label_font,
             center_x=task.SCREEN_WIDTH // 2,
             top=rect2.bottom + task.ui(task.CONF_BAR_GAP_BASE),
-            confidence=confidence_state.get("confidence"),
-            masked=bool(confidence_state.get("masked")),
+            confidence=confidence_state["confidence"],
             fg=AID_WHITE,
         )
 
@@ -1703,7 +1701,9 @@ def draw_automation_example_slide(surface, slide):
 def draw_confidence_example_slide(surface, slide):
     trial = AUTO_CONFLICT_TRIAL if slide["automation_label"] == "CONFLICT" else AUTO_NONCONF_TRIAL
     conf = slide.get("confidence")
-    state = {"draw": True, "masked": conf is None, "confidence": conf}
+    # confidence None: the banner as in a block without confidence (AID_NOCONF),
+    # 'AID JUDGES:' and the label only, with no confidence row.
+    state = {"draw": conf is not None, "confidence": conf}
 
     meta = draw_trial_snapshot(
         surface,
@@ -1716,11 +1716,12 @@ def draw_confidence_example_slide(surface, slide):
     )
 
     aid_meta = meta.get("aid_meta") or {}
+    # The arrow points at the confidence row, or at the recommendation when no row is drawn.
     target_rect = aid_meta.get("confidence_rect") or aid_meta.get("value_rect")
     if target_rect is None:
         return
     # Left-side boxes sit below the aircraft, right of the guide cross, so the
-    # arrow to the bar passes between the two info blocks.
+    # arrow to the banner passes between the two info blocks.
     box_topleft = (task.ui(760), task.ui(150)) if slide.get("side") == "right" else (task.ui(500), task.ui(300))
     draw_callout(
         surface,

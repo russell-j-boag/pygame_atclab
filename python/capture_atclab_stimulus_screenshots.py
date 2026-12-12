@@ -3,8 +3,9 @@ Render clean ATC stimulus examples for the aid-confidence study.
 
 Writes, for conflict and non-conflict example trials:
   - calibration frames (no aid, as in the unaided CALIBRATION block), and
-  - one aided frame per confidence condition (AID_NOCONF masked bar,
-    AID_ALIGNED / AID_OVER / AID_UNDER bar + number at a representative value).
+  - one aided frame per confidence condition (AID_NOCONF the aid label only, with
+    no confidence row; AID_ALIGNED / AID_OVER / AID_UNDER bar + number at a
+    representative value).
 
 Example:
 
