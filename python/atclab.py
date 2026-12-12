@@ -239,7 +239,7 @@ _CONFIDENCE_SHOWN_SLIDE = {
 _CONFIDENCE_HIDDEN_SLIDE = {
     "title": "",
     "body": (
-        "In this block, the automation will not show how confident it is. "
+        "In this block, the automation will not show its confidence. "
         "Only its recommendation will appear."
     ),
 }

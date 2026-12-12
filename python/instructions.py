@@ -862,9 +862,11 @@ def draw_automation_callout(surface, meta, text, side="left", title=None):
     if side == "right":
         box_topleft = (task.ui(760), task.ui(120))
     else:
-        box_topleft = (task.ui(80), task.ui(120))
+        # Below the aircraft, right of the guide cross, as on the confidence
+        # example slides: the arrow to the banner passes between the info blocks.
+        box_topleft = example_callout_left_topleft()
 
-    draw_callout(
+    return draw_callout(
         surface,
         text,
         box_topleft,
@@ -989,7 +991,13 @@ def draw_callout_multi(surface, text, box_topleft, targets, align="center", titl
         )
         
         
+def example_callout_left_topleft():
+    """Top-left of a left-side callout on the aid and confidence example slides."""
+    return (task.ui(500), task.ui(300))
+
+
 def draw_callout(surface, text, box_topleft, target_xy, align="center", title=None):
+    """Draw a callout box with an arrow to target_xy; returns the box rect."""
     box = draw_callout_box(surface, text, box_topleft, align=align, title=title)
 
     start = _nearest_box_anchor(box, target_xy)
@@ -1001,7 +1009,7 @@ def draw_callout(surface, text, box_topleft, target_xy, align="center", title=No
     dist = math.hypot(vx, vy)
 
     if dist < 1:
-        return
+        return box
 
     ux = vx / dist
     uy = vy / dist
@@ -1040,6 +1048,7 @@ def draw_callout(surface, text, box_topleft, target_xy, align="center", title=No
             (int(right[0]), int(right[1])),
         ],
     )
+    return box
 
 
 def _nearest_box_anchor(box, target_xy):
@@ -1689,13 +1698,14 @@ def draw_automation_example_slide(surface, slide):
     )
 
     side = "right" if slide["automation_label"] == "NON-CONF" else "left"
-    draw_automation_callout(
+    box = draw_automation_callout(
         surface,
         meta,
         slide["body"],
         side=side,
         title="Recommendation",
     )
+    return meta, box
 
 
 def draw_confidence_example_slide(surface, slide):
@@ -1719,11 +1729,11 @@ def draw_confidence_example_slide(surface, slide):
     # The arrow points at the confidence row, or at the recommendation when no row is drawn.
     target_rect = aid_meta.get("confidence_rect") or aid_meta.get("value_rect")
     if target_rect is None:
-        return
+        return meta, None
     # Left-side boxes sit below the aircraft, right of the guide cross, so the
     # arrow to the banner passes between the two info blocks.
-    box_topleft = (task.ui(760), task.ui(150)) if slide.get("side") == "right" else (task.ui(500), task.ui(300))
-    draw_callout(
+    box_topleft = (task.ui(760), task.ui(150)) if slide.get("side") == "right" else example_callout_left_topleft()
+    box = draw_callout(
         surface,
         slide["body"],
         box_topleft,
@@ -1731,6 +1741,7 @@ def draw_confidence_example_slide(surface, slide):
         align="left",
         title=slide.get("callout_title", "Confidence"),
     )
+    return meta, box
 
 
 def draw_slide(surface, idx):
