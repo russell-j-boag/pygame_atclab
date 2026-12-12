@@ -5150,6 +5150,7 @@ class ATCLabApp:
         The first recorded part of a launch gets the camera set-up, calibration and validation
         (in a full session: part 1 of the first condition); every later part gets the operator
         screen (C = recalibrate) first. Every recorded part ends its start with a drift check.
+        Option/Alt+Q on the operator screen returns {"quit": True} with nothing recorded.
         """
         if not block_is_eye_tracked(block_name):
             return None
@@ -5167,6 +5168,8 @@ class ATCLabApp:
             self._et_calibrated = True
         else:
             choice = run_et_operator_screen(self.screen, self.clock, self.font, block_name)
+            if choice == "quit":
+                return {"quit": True}
             if choice == "recalibrate":
                 info.update(self.tracker.calibrate())
         info.update(self.tracker.drift_check(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2))
@@ -5398,7 +5401,7 @@ class ATCLabApp:
 
         The launch's first camera set-up is preceded by the "wait for the experimenter" screen,
         shown before the EDF is opened so that quitting there leaves no empty EDF. Returns True
-        if the session was quit on that screen.
+        if the session was quit on that screen or on the operator screen.
         """
         self.results = []
         if self._needs_first_et_setup(block_name):
@@ -5406,6 +5409,8 @@ class ATCLabApp:
             if isinstance(res, dict) and res.get("quit"):
                 return True
         et_started = self._et_start_part(block_order=block_order, block_name=block_name, part=part)
+        if et_started is not None and et_started.get("quit"):
+            return True
         self.run_trials(n_trials=sizes[part - 1], block_name=block_name, block_idx=block_order,
                         part=part, part_offset=sum(sizes[:part - 1]))
         self._et_end_part(block_order=block_order, block_name=block_name, part=part, started=et_started)
@@ -5536,7 +5541,8 @@ def run_et_wait_screen(screen, clock, font) -> Dict[str, bool]:
 
 def run_et_operator_screen(screen, clock, font, block_name: str) -> str:
     """Before every recorded part after the first: the experimenter recalibrates (C) or goes on to
-    the drift check (Enter / Space)."""
+    the drift check (Enter / Space). Returns "recalibrate", "continue" or, on Option/Alt+Q, "quit"
+    (closes the task, as on the other between-block screens)."""
     lines = [
         "Eye tracker check",
         "",
@@ -5548,7 +5554,7 @@ def run_et_operator_screen(screen, clock, font, block_name: str) -> str:
         for event in pygame.event.get():
             if event.type == pygame.KEYDOWN:
                 if is_hard_quit_event(event):
-                    return "continue"
+                    return "quit"
                 if event.key == pygame.K_c:
                     return "recalibrate"
                 if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):

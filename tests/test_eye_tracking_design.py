@@ -504,7 +504,8 @@ class SessionFlowTests(unittest.TestCase):
     def setUpClass(cls):
         pygame.init()
 
-    def run_flow(self, pid, *, pilot, block=None, part=None, make_tracker=FlowTracker, wait_quit=False):
+    def run_flow(self, pid, *, pilot, block=None, part=None, make_tracker=FlowTracker, wait_quit=False,
+                 operator="continue"):
         log = []
         timing = AutoResponder(policy="truth")
         app = bare_app(timing, pid=pid, pilot=pilot)
@@ -546,7 +547,7 @@ class SessionFlowTests(unittest.TestCase):
                 ("run_trial", fake_run_trial),
                 ("run_preblock_screen", logger("preblock", {"quit": False}, with_name=True)),
                 ("run_break_screen", logger("break", {"quit": False})),
-                ("run_et_operator_screen", logger("operator", "continue")),
+                ("run_et_operator_screen", logger("operator", operator)),
                 ("run_et_wait_screen", logger("et_wait", {"quit": wait_quit})),
                 ("show_block_feedback", logger("feedback", None, with_name=True)),
                 ("run_postblock_slider_questions", logger("sliders", item, with_name=True)),
@@ -685,6 +686,20 @@ class SessionFlowTests(unittest.TestCase):
         self.assertEqual({r["block"] for r in app.all_results}, {"CALIBRATION"})
         self.assertTrue(any(f.endswith("_b01_CALIBRATION.csv") for f in files))   # the staircase is kept
 
+    def test_quitting_the_operator_screen_ends_the_session_and_keeps_finished_parts(self):
+        choices = iter(["continue", "quit"])          # part 2 of the first condition, then the second condition
+        app, flow, files = self.run_flow(3, pilot=True, operator=lambda: next(choices))
+        first, second = task.counterbalance_allocation_for_participant(3)["block_order"][:2]
+        self.assertEqual(flow[-1], ("operator",))
+        self.assertEqual(flow.count(("drift",)), 2)   # none after the quit
+        self.assertFalse(app.tracker.session_open)
+        self.assertEqual({(r["block"], r["part"]) for r in app.all_results},
+                         {("CALIBRATION", 1), (first, 1), (first, 2)})
+        for part in (1, 2):
+            self.assertTrue(any(f.endswith(f"_b02_{first}_P{part}.csv") for f in files))
+        self.assertFalse(any(second in f for f in files))
+        self.assertEqual([(r["block"], r["part"]) for r in app.eyetracking_rows], [(first, 1), (first, 2)])
+
     def test_invalid_part_requests_stop_before_anything_runs(self):
         for block, part in ((None, 1), ("CALIBRATION", 1), ("MANUAL", 3), ("MANUAL", 0)):
             with self.subTest(block=block, part=part):
@@ -743,6 +758,29 @@ class WaitScreenTests(unittest.TestCase):
 
     def test_hard_quit(self):
         self.assertEqual(self.show([(pygame.K_q, pygame.KMOD_LALT)]), ({"quit": True}, 1))
+
+
+class OperatorScreenTests(unittest.TestCase):
+    """The real run_et_operator_screen on the real pygame event queue (dummy driver)."""
+
+    def test_keys(self):
+        pygame.init()
+        screen = pygame.display.set_mode((1280, 720))
+        font = pygame.font.Font(FONT, 24)
+
+        def tick(_fps, calls=[]):
+            calls.append(1)
+            if len(calls) > 50:
+                raise TimeoutError
+        for key, mod, expected in ((pygame.K_q, pygame.KMOD_LALT, "quit"), (pygame.K_c, 0, "recalibrate"),
+                                   (pygame.K_RETURN, 0, "continue"), (pygame.K_KP_ENTER, 0, "continue"),
+                                   (pygame.K_SPACE, 0, "continue")):
+            with self.subTest(expected, key=pygame.key.name(key)):
+                pygame.event.clear()
+                for k, m in ((pygame.K_q, 0), (pygame.K_d, 0), (key, mod)):      # plain Q and D do nothing
+                    pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=k, mod=m, unicode=""))
+                self.assertEqual(task.run_et_operator_screen(screen, types.SimpleNamespace(tick=tick), font,
+                                                             "MANUAL"), expected)
 
 
 @unittest.skipUnless(importlib.util.find_spec("pylink"), "SR Research pylink not installed in this Python")

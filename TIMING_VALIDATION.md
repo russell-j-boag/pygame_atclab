@@ -147,8 +147,8 @@ participant. A block or part re-run on its own writes its own files only (with
 `block_idx` 1), and these must be merged by hand. The same goes for a session that
 stops early: `b00_ALL` is written only when a full session finishes, so an unfinished one
 leaves the file of each completed part and no `b00_ALL`. Alt+Q ends only the current part
-during trials, but on the BREAK screen, as on the other screens between blocks, it closes
-the task.
+during trials, but on the BREAK and "Eye tracker check" screens, as on the other screens
+between blocks, it closes the task.
 
 ## 5. Collate, validate and prepare for analysis
 
