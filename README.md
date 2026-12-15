@@ -40,9 +40,9 @@ measure of effort.
   part: 100 conflict and 100 non-conflict trials per part; aid errors exact within
   each conflict status (AUTOMATION1 5 + 5 wrong, AUTOMATION2 35 + 35), then
   shuffled. Counts are therefore exact per condition too.
-- Post-block sliders after every block (manual items after CALIBRATION and
-  MANUAL, aid items after the aid blocks); the trust questionnaire after each
-  aid block.
+- One post-block accuracy slider after every block (own accuracy after
+  CALIBRATION and MANUAL, the aid's accuracy after the aid blocks); the trust
+  questionnaire after each aid block.
 
 ## Gaze-friendly display
 

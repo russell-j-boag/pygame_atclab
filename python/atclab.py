@@ -441,9 +441,12 @@ FIX_THICKNESS  = FIX_THICKNESS_BASE
 
 ENABLE_POSTBLOCK_SLIDERS = True
 
+# Question, label and questionnaire wording is identical in all four Semester 1
+# 2027 tasks (confidence, complementarity, ATC and virus eye tracking). Own
+# accuracy is asked after manual blocks only (decided 2026-12-15).
 ACCURACY_SLIDER_ANCHORS = [
     (0,   "All incorrect"),
-    (50,  "Half correct and half incorrect"),
+    (50,  "Half correct and half incorrect\n(guessing at random)"),
     (100, "All correct"),
 ]
 
@@ -459,11 +462,6 @@ SLIDER_ITEMS_AUTOMATION = [
     {
         "key": "perc_auto_correct",
         "question": "For the automation's recommendations, what percentage do you think were correct in the preceding block of trials?",
-        "anchors": ACCURACY_SLIDER_ANCHORS,
-    },
-    {
-        "key": "perc_self_correct",
-        "question": "For your responses, what percentage do you think were correct in the preceding block of trials?",
         "anchors": ACCURACY_SLIDER_ANCHORS,
     },
 ]
@@ -3161,7 +3159,7 @@ def run_slider_question(screen, clock, font_title, font_body, item,
     Supports optional anchor labels via item["anchors"], e.g.
         "anchors": [
             (0,   "All incorrect"),
-            (50,  "Half correct and half incorrect"),
+            (50,  "Half correct and half incorrect\\n(guessing at random)"),
             (100, "All correct"),
         ]
 
@@ -3319,18 +3317,21 @@ def run_slider_question(screen, clock, font_title, font_body, item,
                     max(1, ui(2))
                 )
 
-                label_surf = anchor_font.render(str(anchor_text), True, TEXT_COLOR)
-                label_rect = label_surf.get_rect(midtop=(tx, labels_y))
+                line_y = labels_y
+                for text in str(anchor_text).split("\n"):
+                    label_surf = anchor_font.render(text, True, TEXT_COLOR)
+                    label_rect = label_surf.get_rect(midtop=(tx, line_y))
 
-                # Keep labels on screen
-                if label_rect.left < content_x:
-                    label_rect.left = content_x
-                if label_rect.right > content_x + content_w:
-                    label_rect.right = content_x + content_w
+                    # Keep labels on screen
+                    if label_rect.left < content_x:
+                        label_rect.left = content_x
+                    if label_rect.right > content_x + content_w:
+                        label_rect.right = content_x + content_w
 
-                screen.blit(label_surf, label_rect)
+                    screen.blit(label_surf, label_rect)
+                    line_y += anchor_font.get_linesize()
 
-            hint_y = track_y + ui(95)
+            hint_y = track_y + ui(110)
         else:
             # Hint line between slider and button
             hint_y = track_y + ui(38)
