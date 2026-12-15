@@ -2,10 +2,10 @@
 Render clean ATC stimulus examples for the aid-confidence study.
 
 Writes, for conflict and non-conflict example trials:
-  - calibration frames (no aid, as in the unaided CALIBRATION block), and
+  - calibration frames (no aid, as in the unaided CALIBRATION block),
+  - manual frames (the masked ######## string, as in the MANUAL block), and
   - one aided frame per confidence condition (AID_NOCONF the aid label only, with
-    no confidence row; AID_ALIGNED / AID_OVER / AID_UNDER bar + number at a
-    representative value).
+    no confidence row; AID_ALIGNED / AID_UNDER bar + number at the block mean).
 
 Example:
 
@@ -235,12 +235,9 @@ def make_example_trial(*, conflict: bool, seed: int) -> task.TrialSpec:
 
 
 def representative_confidence(condition: str):
-    """Rounded aid-correct class mean for a confidence condition (None if not shown)."""
+    """Mean displayed confidence of a condition (None if not shown)."""
     spec = task.CONFIDENCE_CONDITIONS[condition]
-    if not spec["shown"]:
-        return None
-    m_correct, _, _ = task.confidence_class_means(spec["target_mean"], spec["sd"])
-    return int(round(m_correct))
+    return int(round(spec["target_mean"])) if spec["shown"] else None
 
 
 def screenshot_specs(conflict_trial: task.TrialSpec, nonconflict_trial: task.TrialSpec) -> list[dict]:
@@ -249,20 +246,21 @@ def screenshot_specs(conflict_trial: task.TrialSpec, nonconflict_trial: task.Tri
         ("CONFLICT", conflict_trial, "CONFLICT"),
         ("NONCONFLICT", nonconflict_trial, "NON-CONF"),
     ):
-        specs.append({
-            "filename": f"{stim.lower()}_calibration.png",
-            "stimulus": stim,
-            "aid_state": "unaided",
-            "aid_label": "",
-            "block": "CALIBRATION",
-            "confidence_condition": "",
-            "aid_confidence": None,
-            "trial": replace(base_trial, automation=None, auto_delay=0.0,
-                             aid_confidence=None, confidence_condition=None),
-            "show_automation": False,
-            "show_masked_banner": False,
-        })
-        for block_name in task.MAIN_BLOCK_NAMES:
+        for block_name, masked in (("CALIBRATION", False), ("MANUAL", True)):
+            specs.append({
+                "filename": f"{stim.lower()}_{block_name.lower()}.png",
+                "stimulus": stim,
+                "aid_state": "unaided",
+                "aid_label": "",
+                "block": block_name,
+                "confidence_condition": "",
+                "aid_confidence": None,
+                "trial": replace(base_trial, automation=None, auto_delay=0.0,
+                                 aid_confidence=None, confidence_condition=None),
+                "show_automation": False,
+                "show_masked_banner": masked,
+            })
+        for block_name in task.AIDED_BLOCK_NAMES:
             cond = task.CONFIDENCE_CONDITION_BY_BLOCK[block_name]
             conf = representative_confidence(cond)
             specs.append({

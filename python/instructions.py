@@ -192,7 +192,7 @@ SLIDES = [
         "title": "AUTOMATED DECISION AID",
         "hide_title": True,
         "body": (
-            "After the first block of trials, you will be\n"
+            "In some blocks of trials, you will be\n"
             "assisted by an Automated Decision Aid,\n"
             "whose recommendation will appear here"
         ),
@@ -240,7 +240,8 @@ SLIDES = [
         "body": (
             "In some blocks, the automation will also\n"
             "show how confident it is that its\n"
-            "recommendation is correct"
+            "recommendation is correct,\n"
+            "from 50% to 100%"
         ),
         "automation_label": "CONFLICT",
         "confidence": 92,
@@ -252,14 +253,15 @@ SLIDES = [
         "title": "AUTOMATION CONFIDENCE",
         "hide_title": True,
         "body": (
-            "The bar fills from 50% (empty: a guess)\n"
-            "to 100% (full: certain). The number\n"
-            "beside the bar shows the same value.\n\n"
-            "Here, the automation is less confident\n"
-            "in its recommendation"
+            "50% means the automation is guessing,\n"
+            "no better than a coin toss.\n"
+            "100% means it is certain.\n\n"
+            "Here it shows 70%. It estimates it would\n"
+            "be right about 7 times out of 10\n"
+            "on trials like this"
         ),
         "automation_label": "NON-CONF",
-        "confidence": 61,
+        "confidence": 70,
         "side": "right",
         "callout_title": "Confidence",
     },
@@ -283,9 +285,14 @@ SLIDES = [
         "center_title": True,
         "small_body": True,
         "body": (
-            "Before each block, you will be told whether the automation will show its confidence in that block.\n\n"
-            "The automation is not perfect, and it will sometimes make incorrect recommendations. "
-            "Deciding whether each pair is a conflict or a non-conflict is always your responsibility."
+            "The automation's confidence can vary from trial to trial. "
+            "Its accuracy is the same in every block where it gives advice, "
+            "but how confident it says it is can differ between blocks. "
+            "Please judge its confidence afresh in each block.\n\n"
+            "Although the automation is very good, it is not perfect. "
+            "You are free to agree or disagree with it on any trial. "
+            "Deciding whether each pair is a conflict or a non-conflict is always your responsibility.\n\n"
+            "Before each block, you will be told what the automation will show."
         ),
     },
     {
@@ -294,12 +301,14 @@ SLIDES = [
         "center_title": True,
         "small_body": True,
         "body": (
+            "Your goal is to make as many correct decisions as you can. "
+            "After each response you will see whether you were correct. "
             "We will keep an ongoing tally of your performance. "
             "At the end of the experiment you will receive a point-based bonus, up to $25, based on your performance score.\n\n"
             "You will have up to 10 seconds to respond per trial. "
             "Incorrect responses and responses not made before the deadline will reduce your performance score, so try "
             "to respond as quickly and accurately as possible.\n\n"
-            "You may take short breaks at any time between trials.\n\n"
+            "You may take short breaks at any time between trials."
         ),
     },
     {
@@ -512,7 +521,8 @@ def draw_info_box_custom(surface, callsign, speed_label, topleft,
 
 
 # The intro slides (display focus on the banner, automation intro 1 and 2) show this
-# example recommendation in the banner. The task never shows a masked "########" banner.
+# example recommendation in the banner. (The MANUAL block shows a masked "########" string there;
+# its block screen says to ignore it.)
 EXAMPLE_AID_LABEL = "CONFLICT"
 
 
@@ -536,9 +546,12 @@ def draw_aid_banner_custom(surface, label, y, confidence_state=None):
     surf2 = aid_font.render(label_up, True, AID_WHITE)
     rect2 = surf2.get_rect(midtop=(task.SCREEN_WIDTH // 2, rect1.bottom + 2))
 
-    confidence_rect = None
+    confidence_rect = confidence_point = None
     if confidence_state and confidence_state.get("draw"):
         # Same geometry as task.draw_aid_banner_top_center's confidence row.
+        row = task.confidence_bar_layout(aid_label_font, center_x=task.SCREEN_WIDTH // 2,
+                                         top=rect2.bottom + task.ui(task.CONF_BAR_GAP_BASE), value_text="100%")
+        confidence_point = (row["bar"].centerx, row["tick_bottom"])
         confidence_rect = task.draw_confidence_bar(
             surface,
             aid_label_font,
@@ -552,6 +565,8 @@ def draw_aid_banner_custom(surface, label, y, confidence_state=None):
         "label_rect": rect1,
         "value_rect": rect2,
         "confidence_rect": confidence_rect,
+        # Where an arrow to the row ends: under the middle of the bar, between the end labels.
+        "confidence_point": confidence_point,
     }
 
 
@@ -1176,7 +1191,7 @@ def draw_display_focus(surface, meta, focus):
         if meta.get("aid_meta") and meta["aid_meta"].get("value_rect"):
             draw_callout(
                 surface,
-                "After the first block, the aid's\nrecommendation will appear here",
+                "In some blocks, an automated aid's\nrecommendation will appear here",
                 (task.ui(80), task.ui(90)),
                 meta["aid_meta"]["value_rect"].midbottom,
                 align="left",
@@ -1726,18 +1741,18 @@ def draw_confidence_example_slide(surface, slide):
     )
 
     aid_meta = meta.get("aid_meta") or {}
-    # The arrow points at the confidence row, or at the recommendation when no row is drawn.
-    target_rect = aid_meta.get("confidence_rect") or aid_meta.get("value_rect")
-    if target_rect is None:
+    # The arrow points at the confidence bar, or at the recommendation when no row is drawn.
+    if aid_meta.get("value_rect") is None:
         return meta, None
+    target = aid_meta.get("confidence_point") or aid_meta["value_rect"].midbottom
     # Left-side boxes sit below the aircraft, right of the guide cross, so the
     # arrow to the banner passes between the two info blocks.
-    box_topleft = (task.ui(760), task.ui(150)) if slide.get("side") == "right" else example_callout_left_topleft()
+    box_topleft = (task.ui(800), task.ui(190)) if slide.get("side") == "right" else example_callout_left_topleft()
     box = draw_callout(
         surface,
         slide["body"],
         box_topleft,
-        target_rect.midbottom,
+        target,
         align="left",
         title=slide.get("callout_title", "Confidence"),
     )

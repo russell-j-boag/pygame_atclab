@@ -105,11 +105,12 @@ then say `unverified_override`, and the validator rejects them.)
 ## 4. Pilot session with deliberate behaviours
 
 ```r
+run_propensity(pilot = TRUE)      # enter participant number 999; six questions
 run_atclab(pilot = TRUE)          # enter participant number 999
 ```
 
-The pilot has 40 CALIBRATION trials and then 20 trials in each of the 4 aided
-blocks. Follow this script, and note the block and trial number of each
+The pilot has 40 CALIBRATION trials and then 20 trials in each of the 4 main
+blocks (MANUAL and three aided). Follow this script, and note the block and trial number of each
 behaviour (the trial counter is on screen):
 
 | # | Do this | Expected in the data |
@@ -125,11 +126,11 @@ behaviour (the trial counter is on screen):
 After the session, check the resume path for the block you cut short:
 
 ```r
-run_atclab(pilot = TRUE, block = "AID_OVER")     # use the block truncated in (f)
+run_atclab(pilot = TRUE, block = "AID_UNDER")    # use the block truncated in (f)
 ```
 
 The console should print `Loaded CALIBRATION DOMS params from disk` and write
-`results_p999_<new timestamp>_PILOT_b01_AID_OVER.csv` (one 20-trial block).
+`results_p999_<new timestamp>_PILOT_b01_AID_UNDER.csv` (one 20-trial block).
 
 **Known limitation:** `collate_data.R` collates the most recent `b00_ALL` file per
 participant. A block re-run on its own writes per-block files only, and these must

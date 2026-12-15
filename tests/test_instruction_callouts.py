@@ -49,7 +49,7 @@ def _worker(w, h):
         elif kind == "confidence_example":
             meta, box = ins.draw_confidence_example_slide(surface, slide)
             aid = meta["aid_meta"]
-            target = (aid.get("confidence_rect") or aid["value_rect"]).midbottom
+            target = aid.get("confidence_point") or aid["value_rect"].midbottom
         else:
             continue
         r = task.CIRCLE_RADIUS

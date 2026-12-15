@@ -6,7 +6,8 @@
 #                                          [--expect-participants N]
 #
 # <data_dir> is the output directory of collate_data.R (data_aid_confidence.csv,
-# data_aid_confidence_summary.csv, data_aid_confidence_display_checks.csv).
+# data_aid_confidence_summary.csv, data_aid_confidence_display_checks.csv,
+# data_aid_confidence_propensity.csv).
 # Design constants and the counterbalance table come from analysis/ (exported
 # from python/atclab.py by analysis/export_design_tables.py).
 # Prints a report; exits with status 1 if any check fails.
@@ -89,6 +90,7 @@ required <- c(
   "stimulus", "is_conflict", "DOMS", "deadline_s", "response", "rt_s", "rt_ms", "correct",
   "outcome", "feedback", "aid_label", "aid_correct", "aid_accuracy_setting", "followed_aid",
   "confidence_condition", "aid_confidence", "aid_confidence_shown", "conf_target_mean",
+  "aid_p_correct",
   "counterbalance_row", "condition_order_idx", "block_order", "pilot", "key_conflict", "key_nonconf",
   audit_cols, display_cols
 )
@@ -99,7 +101,7 @@ check(nrow(d) > 0L, sprintf("%d trial rows", nrow(d)))
 
 for (col in c("block_idx", "trial_idx", "global_trial", "is_conflict", "DOMS", "deadline_s", "rt_s",
               "rt_ms", "correct", "aid_correct", "aid_accuracy_setting", "followed_aid", "aid_confidence",
-              "aid_confidence_shown", "conf_target_mean", "counterbalance_row", "condition_order_idx",
+              "aid_confidence_shown", "conf_target_mean", "aid_p_correct", "counterbalance_row", "condition_order_idx",
               "pilot", "stimulus_onset_s", "response_timestamp_s", "n_ignored_pre_onset_keydowns",
               "response_readout_delay_s", "display_refresh_hz", "n_late_flips", "max_flip_interval_s")) {
   d[[col]] <- num(d[[col]])
@@ -112,7 +114,7 @@ aid_map <- unlist(design$aid_labels)
 cond_by_block <- unlist(design$confidence_condition_by_block)
 cond_spec <- design$confidence_conditions
 timeout <- d$response == "TIMEOUT"
-aided <- d$block != design$calibration_block
+aided <- d$block %in% design$aided_blocks
 answered <- !timeout
 
 # ---------------------------------------------------------------------------
@@ -137,8 +139,8 @@ check_rows(!aided | same(d$aid_correct, as.numeric(aid_resp == d$stimulus)),
            "aid_correct == (aid_label == stimulus) on aided trials", d)
 check_rows(!aided | same(d$aid_accuracy_setting, design$aid_accuracy), "aid_accuracy_setting on aided trials", d)
 check_rows(aided | (is.na(d$aid_label) & is.na(d$aid_correct) & is.na(d$followed_aid) &
-                      is.na(d$confidence_condition) & is.na(d$aid_confidence)),
-           "aid fields empty on CALIBRATION trials", d)
+                      is.na(d$confidence_condition) & is.na(d$aid_confidence) & is.na(d$aid_p_correct)),
+           "aid fields empty on CALIBRATION and MANUAL trials", d)
 check_rows(!aided | timeout | same(d$followed_aid, as.numeric(d$response == aid_resp)),
            "followed_aid == (response == aid label) on aided answered trials", d)
 check_rows(!(aided & timeout) | is.na(d$followed_aid), "followed_aid empty on timeouts", d)
@@ -155,6 +157,14 @@ target_mean <- vapply(d$confidence_condition, function(c) {
   if (is.na(c) || is.null(cond_spec[[c]]$target_mean)) NA_real_ else as.numeric(cond_spec[[c]]$target_mean)
 }, numeric(1))
 check_rows(!shown | same(d$conf_target_mean, target_mean), "conf_target_mean matches condition", d)
+gamma <- vapply(d$confidence_condition, function(c) {
+  if (is.na(c) || is.null(cond_spec[[c]]$gamma)) NA_real_ else as.numeric(cond_spec[[c]]$gamma)
+}, numeric(1))
+check_rows(is.na(d$aid_p_correct) == !shown, "aid_p_correct present iff confidence is shown", d)
+check_rows(!shown | (d$aid_p_correct >= 0.5 & d$aid_p_correct <= 1), "aid_p_correct in [.5, 1]", d)
+exact_conf <- pmin(pmax(100 * (0.5 + 0.5 * pmax(2 * d$aid_p_correct - 1, 0)^gamma), rng[1]), rng[2])
+check_rows(!shown | abs(d$aid_confidence - exact_conf) <= 0.5 + 1e-6,
+           "aid_confidence is aid_p_correct through the condition's scale (aligned: the same value)", d)
 
 # ---------------------------------------------------------------------------
 section("RT and timeout coding (ptb_queue_flip_v1)")
@@ -261,14 +271,13 @@ for (pid in participants) {
 }
 
 # ---------------------------------------------------------------------------
-section("Design cells per aided block (complete blocks; recomputed from trial rows)")
+section("Design cells per main block (complete blocks; recomputed from trial rows)")
 round_half_up <- function(x) floor(x + 0.5)
 cells <- d %>% filter(aided) %>%
   group_by(participant_id, block, confidence_condition) %>%
   summarise(n = n(), n_conflict = sum(stimulus == "conflict"), n_aid_correct = sum(aid_correct == 1),
             n_aid_err_conflict = sum(aid_correct == 0 & stimulus == "conflict"),
             mean_conf = if (all(is.na(aid_confidence))) NA_real_ else mean(aid_confidence),
-            r_conf = if (all(is.na(aid_confidence))) NA_real_ else suppressWarnings(cor(aid_confidence, aid_correct)),
             .groups = "drop")
 for (i in seq_len(nrow(cells))) {
   cl <- cells[i, ]
@@ -287,20 +296,57 @@ for (i in seq_len(nrow(cells))) {
     check(abs(cl$mean_conf - spec$target_mean) <= design$confidence_mean_tolerance,
           sprintf("%s: mean confidence %.2f (target %g +/- %g)", tag, cl$mean_conf, spec$target_mean,
                   design$confidence_mean_tolerance))
-    check(abs(cl$r_conf - design$confidence_target_r) <= design$confidence_r_tolerance + 1e-12,
-          sprintf("%s: r(confidence, aid correct) = %.3f (target %.2f +/- %.2f)", tag, cl$r_conf,
-                  design$confidence_target_r, design$confidence_r_tolerance))
   }
 }
+manual <- d %>% filter(block == "MANUAL") %>% group_by(participant_id) %>%
+  summarise(n = n(), n_conflict = sum(stimulus == "conflict"), .groups = "drop")
+for (i in seq_len(nrow(manual))) {
+  ml <- manual[i, ]
+  if (is.null(complete_block[[paste(ml$participant_id, "MANUAL")]])) next
+  check(ml$n_conflict %in% c(floor(ml$n / 2), ceiling(ml$n / 2)),
+        sprintf("participant %d MANUAL: %d/%d conflict", ml$participant_id, ml$n_conflict, ml$n))
+}
+bands <- d %>% filter(shown) %>%
+  mutate(band = cut(aid_confidence, c(49, 59, 69, 79, 89, 99), labels = c("50-59", "60-69", "70-79", "80-89", "90-99"))) %>%
+  group_by(confidence_condition, band) %>%
+  summarise(n = n(), mean_shown = round(mean(aid_confidence), 1),
+            pct_aid_correct = round(100 * mean(aid_correct), 1), .groups = "drop")
+info("shown confidence against how often the advice was right, all participants pooled (report only):")
+print(as.data.frame(bands), row.names = FALSE)
 summary_path <- file.path(data_dir, "data_aid_confidence_summary.csv")
 if (check(file.exists(summary_path), "data_aid_confidence_summary.csv exists")) {
   s <- read_csv(summary_path, col_types = cols(.default = col_character()))
-  check(nrow(s) == length(participants) * length(design$main_blocks),
+  check(nrow(s) == length(participants) * length(design$aided_blocks),
         sprintf("confidence summary: %d rows (participants x aided blocks)", nrow(s)))
   check(all(s$confidence_condition == unname(cond_by_block[s$block])), "confidence summary conditions match blocks")
   s_shown <- s[s$confidence_shown == "1", ]
-  check(all(abs(num(s_shown$planned_r) - design$confidence_target_r) <= design$confidence_r_tolerance + 1e-9),
-        "confidence summary planned_r within target")
+  check(all(abs(num(s_shown$planned_mean) - num(s_shown$conf_target_mean)) <= design$confidence_mean_tolerance + 1e-4),
+        "confidence summary planned_mean within target")
+}
+
+# ---------------------------------------------------------------------------
+section("Propensity to trust")
+prop_path <- file.path(data_dir, "data_aid_confidence_propensity.csv")
+if (check(file.exists(prop_path), "data_aid_confidence_propensity.csv exists")) {
+  p <- read_csv(prop_path, col_types = cols(.default = col_character()))
+  items <- design$propensity_items
+  scale <- design$response_scale
+  if (check(nrow(p) == length(participants) * nrow(items),
+            sprintf("%d rows (participants x %d items)", nrow(p), nrow(items)))) {
+    p$participant_id <- as.integer(p$participant_id)
+    complete_set <- vapply(participants, function(pid) {
+      identical(p$item_key[p$participant_id == pid][order(num(p$item_idx[p$participant_id == pid]))], items$key)
+    }, logical(1))
+    check(all(complete_set), "one complete set of items per participant",
+          sprintf("participant %s", participants[!complete_set]))
+    response <- num(p$response)
+    reverse <- items$reverse[match(p$item_key, items$key)]
+    check(all(response %in% seq(scale[1], scale[2])), sprintf("responses are whole numbers %d-%d", scale[1], scale[2]))
+    check(all(num(p$reverse_scored) == as.numeric(reverse)) &&
+            all(num(p$response_scored) == ifelse(reverse, sum(scale) - response, response)),
+          "reverse-scored items recoded")
+    check(all(p$pilot == as.character(as.integer(expect_pilot))), "pilot flag matches the session")
+  }
 }
 
 # ---------------------------------------------------------------------------

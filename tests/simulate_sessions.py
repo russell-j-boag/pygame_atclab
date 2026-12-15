@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Simulated participants through the real ATC aid-confidence task code.
 
-Every session runs ``ATCLabApp.run()`` end to end (CALIBRATION then the four
-aided blocks in the participant's counterbalanced order, real trial generation,
+Every session runs ``ATCLabApp.run()`` end to end (propensity items,
+CALIBRATION, then MANUAL and the three aided blocks in the participant's counterbalanced order, real trial generation,
 schedules, staircase, response windows, CSV writers) under the SDL *dummy*
 video driver with a deterministic fake PTB clock/queue (``tests/fake_timing.py``).
 Only the participant-facing screens are auto-answered and the fixation/feedback
@@ -403,7 +403,7 @@ def run_participant(pid, output_dir, *, pilot=False, seed=2027, stub_draw=False)
             ("run_endblock_screen", wait(1.0)),
             ("show_block_feedback", lambda *a, **k: None),
             ("run_slider_question", lambda *a, **k: rng.randint(40, 90)),
-            ("run_likert_question", lambda *a, **k: rng.randint(1, 7)),
+            ("run_likert_question", lambda *a, **k: rng.randint(task.QUESTION_SCALE_MIN, task.QUESTION_SCALE_MAX)),
             ("run_questionnaire_intro_screen", wait(1.0)),
             ("run_experiment_complete_screen", lambda *a, **k: None),
         ):

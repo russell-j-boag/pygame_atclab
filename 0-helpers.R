@@ -21,7 +21,7 @@ validate_block <- function(block) {
   
   b <- toupper(trimws(block))
   
-  valid <- c("CALIBRATION", "AID_NOCONF", "AID_ALIGNED", "AID_OVER", "AID_UNDER")
+  valid <- c("CALIBRATION", "MANUAL", "AID_NOCONF", "AID_ALIGNED", "AID_UNDER")
   
   if (!(b %in% valid)) {
     stop(
@@ -50,14 +50,34 @@ run_instructions <- function(atclab_script = "python/instructions.py",
 }
 
 
+# Helper function to ask the propensity-to-trust items (run before the
+# instructions). The participant number is typed on the first screen; answers go to
+# output/results_<participant>_<time>_PROPENSITY.csv. If this step is skipped, the
+# task asks the items itself before the first block.
+run_propensity <- function(atclab_script = "python/atclab.py",
+                           conda_env = "r-pygame",
+                           pilot = FALSE) {
+  stopifnot(file.exists(atclab_script))
+  stopifnot(is.logical(pilot), length(pilot) == 1)
+
+  py_bin <- get_python_bin(conda_env)
+  args <- c(atclab_script, "--propensity", if (isTRUE(pilot)) "--pilot")
+
+  message("Running command:\n  ", py_bin, " ", paste(args, collapse = " "))
+
+  status <- system2(py_bin, args)
+  invisible(status)
+}
+
+
 # Helper function to run task
 #
-# The full session (no `block`) runs CALIBRATION then the four aided blocks in
-# the participant's counterbalanced order; the participant number is typed on
+# The full session (no `block`) runs CALIBRATION then MANUAL and the three aided
+# blocks in the participant's counterbalanced order; the participant number is typed on
 # the first pygame screen. Block lengths, aid accuracy (80%) and confidence
 # conditions are defined in python/atclab.py, so `n_trials`, `automation_on`
 # and `automation_acc` do not change the session (each block sets its own).
-# `pilot = TRUE` runs a short session (40 calibration trials, 20 per aided
+# `pilot = TRUE` runs a short session (40 calibration trials, 20 per main
 # block) whose output files carry a _PILOT_ tag.
 # The task window is vsync-locked and verified at launch; if verification fails
 # the task stops with a [DISPLAY TIMING ERROR]. `allow_no_vsync = TRUE` is for
@@ -150,12 +170,13 @@ run_atclab <- function(n_trials         = 20,
 }
 
 # # You can run one block at a time by selecting a specific block
-# # (aided blocks reuse the participant's latest CALIBRATION DOMS summary):
+# # (main blocks reuse the participant's latest CALIBRATION DOMS summary):
 # run_atclab(block = "CALIBRATION")
+# run_atclab(block = "MANUAL")
 # run_atclab(block = "AID_NOCONF")
 # run_atclab(block = "AID_ALIGNED")
-# run_atclab(block = "AID_OVER")
 # run_atclab(block = "AID_UNDER")
 #
 # # Short pilot session (files tagged _PILOT_):
+# run_propensity(pilot = TRUE)
 # run_atclab(pilot = TRUE)

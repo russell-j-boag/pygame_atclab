@@ -13,12 +13,13 @@
 #   Accuracy: timeouts count as incorrect. RT: timeouts excluded; log(rt_s).
 #   Agreement: response == aid label, on aided non-timeout trials (checked
 #          against the task's followed_aid column).
-# Models (aided blocks): accuracy / agreement / log RT ~ confidence_condition +
-# aid_correct (+ participant); in the three shown conditions also ~ aid_confidence
-# + aid_correct (+ participant).
+# Models: accuracy and log RT ~ condition in all four main blocks (reference:
+# manual); in the aided blocks accuracy / agreement / log RT ~ confidence_condition
+# + aid_correct; in the two confidence blocks also ~ aid_confidence + aid_correct.
+# All with participant when there is more than one.
 # --assert-simulated-directions (tests/simulate_sessions.py data only) asserts the
 # simulated effects are recovered: agreement rises with displayed confidence and is
-# higher in OVER than UNDER, log RT falls with displayed confidence, and accuracy is
+# higher in ALIGNED than UNDER, log RT falls with displayed confidence, and accuracy is
 # higher when the aid is correct.
 
 suppressPackageStartupMessages({
@@ -57,15 +58,19 @@ chk(all(is.na(d$agree) == is.na(d$followed_aid) & (is.na(d$agree) | d$agree == d
 cat(sprintf("  INFO  RT200 rule: %d answered trial(s) < 0.200 s excluded; %d at exactly 0.200 s kept; %d timeout(s) kept\n",
             sum(d$rt200_excluded), sum(!d$timeout & !is.na(d$rt_s) & d$rt_s == 0.200), sum(d$timeout)))
 
-a <- d %>% filter(block != "CALIBRATION", !rt200_excluded) %>%
-  mutate(confidence_condition = factor(confidence_condition, levels = c("none", "aligned", "over", "under")))
-multi <- nlevels(droplevels(a$participant)) > 1
+main <- d %>% filter(block != "CALIBRATION", !rt200_excluded) %>%
+  mutate(condition = factor(ifelse(block == "MANUAL", "manual", confidence_condition),
+                            levels = c("manual", "none", "aligned", "under")))
+chk(!anyNA(main$condition), "every main-block trial has a condition")
+a <- main %>% filter(block != "MANUAL") %>%
+  mutate(confidence_condition = factor(confidence_condition, levels = c("none", "aligned", "under")))
+multi <- nlevels(droplevels(main$participant)) > 1
 pterm <- if (multi) " + participant" else ""
-cells <- a %>% group_by(confidence_condition) %>%
+cells <- main %>% group_by(condition) %>%
   summarise(n = n(), accuracy = round(mean(acc), 3), agreement = round(mean(agree, na.rm = TRUE), 3),
             median_rt_s = round(median(rt_s, na.rm = TRUE), 3), mean_confidence = round(mean(aid_confidence), 2),
             timeouts = sum(timeout), .groups = "drop")
-cat("\nCell summary (aided blocks, after RT200):\n")
+cat("\nCell summary (main blocks, after RT200):\n")
 print(as.data.frame(cells), row.names = FALSE)
 
 fit <- function(label, formula, data, family = NULL) {
@@ -83,6 +88,9 @@ fit <- function(label, formula, data, family = NULL) {
   m
 }
 f <- function(lhs, rhs) as.formula(paste(lhs, "~", rhs, pterm))
+fit("Accuracy ~ condition, manual as reference (binomial)", f("acc", "condition"), main, binomial())
+fit("log RT ~ condition, manual as reference (lm)", f("log(rt_s)", "condition"),
+    main %>% filter(!timeout, rt_s > 0))
 m_acc <- fit("Accuracy (binomial)", f("acc", "confidence_condition + aid_correct"), a, binomial())
 ag <- a %>% filter(!is.na(agree))
 m_agree <- fit("Agreement (binomial)", f("agree", "confidence_condition + aid_correct"), ag, binomial())
@@ -109,10 +117,11 @@ if (assert_dirs) {
     }
     x <- coef_p(m_agree_c, "aid_confidence")
     chk(!is.na(x[1]) && x[1] > 0 && x[2] < .05, sprintf("agreement rises with displayed confidence (b = %.4f, p = %.3g)", x[1], x[2]))
-    over <- coef_p(m_agree, "confidence_conditionover")
+    aligned <- coef_p(m_agree, "confidence_conditionaligned")
     under <- coef_p(m_agree, "confidence_conditionunder")
-    chk(!is.na(over[1]) && !is.na(under[1]) && over[1] > under[1],
-        sprintf("agreement higher in OVER than UNDER (b_over = %.3f, b_under = %.3f vs NOCONF)", over[1], under[1]))
+    chk(!is.na(aligned[1]) && !is.na(under[1]) && aligned[1] > under[1],
+        sprintf("agreement higher in ALIGNED than UNDER (b_aligned = %.3f, b_under = %.3f vs NOCONF)",
+                aligned[1], under[1]))
     x <- coef_p(m_rt_c, "aid_confidence")
     chk(!is.na(x[1]) && x[1] < 0 && x[2] < .05, sprintf("log RT falls with displayed confidence (b = %.5f, p = %.3g)", x[1], x[2]))
     x <- coef_p(m_acc, "aid_correct")

@@ -8,16 +8,18 @@ snapshot is written atomically to <out>/<snapshot_id>/ with trials.csv,
 participants.csv, observation_audit.csv and manifest.json (sha256 of inputs and
 outputs, row counts, strength scaling).
 
-Modelled trials are the four aided blocks (CALIBRATION is excluded). Coding:
+Modelled trials are the four main blocks: MANUAL and the three aided blocks
+(CALIBRATION is excluded). Coding:
   subjects  s%03d (source participant id)       trials  1..N per subject (presented order)
   S / R     CONFLICT -> BLACK, NONCONFLICT/NON-CONF -> WHITE (as prepare_virus_atc.py)
-  Aid       aid label mapped the same way (never NONE: every modelled block is aided)
+  Aid       aid label mapped the same way; NONE in the MANUAL block
   rt        seconds; Inf on timeout (right-censored at deadline 10 s); raw_rt is the source rt_s
   observe   timeout OR rt >= 0.2 (exactly 0.2 kept)
   strength  z-scored |DOMS - 5 NM| over all modelled trials (strength_raw keeps NM)
   time      (t - 1) / (N - 1); learn NA
-plus study factors confidence_condition, confidence_shown, aid_confidence (NA when
-not shown), task_block (position 1-4 of the aided block in the participant's order).
+plus study factors confidence_condition ("manual" in the MANUAL block),
+confidence_shown, aid_confidence and aid_p_correct (NA when not shown), task_block
+(position 1-4 of the block in the participant's order).
 
 Usage:
   python analysis/prepare_dmc_trials.py --data data [--out analysis_outputs/dmc] [--include-pilot]
@@ -100,7 +102,7 @@ def prepare(data_dir, output, include_pilot=False):
         assert len({r["run_timestamp"] for r in rr}) == 1, f"participant {pid}: more than one session"
         subject = f"s{int(pid):03d}"
         order = list(dict.fromkeys(r["block"] for r in rr))
-        assert sorted(order) == sorted(main_blocks), f"participant {pid}: aided blocks {order}"
+        assert sorted(order) == sorted(main_blocks), f"participant {pid}: main blocks {order}"
         assert "|".join(order) == rr[0]["block_order"], f"participant {pid}: block order differs from allocation"
         n_sub = len(rr)
         position = {b: i + 1 for i, b in enumerate(order)}
@@ -110,11 +112,16 @@ def prepare(data_dir, output, include_pilot=False):
             seen[block] += 1
             bt = seen[block]
             assert int(r["trial_idx"]) == bt, f"participant {pid} {block}: trial_idx not contiguous"
-            cond = r["confidence_condition"]
-            assert cond == cond_by_block[block]
-            shown = bool(DESIGN["confidence_conditions"][cond]["shown"])
-            assert r["aid_confidence_shown"] == str(int(shown))
-            assert blank(r["aid_confidence"]) == (not shown)
+            aided = block in DESIGN["aided_blocks"]
+            if aided:
+                cond = r["confidence_condition"]
+                assert cond == cond_by_block[block]
+                shown = bool(DESIGN["confidence_conditions"][cond]["shown"])
+                assert r["aid_confidence_shown"] == str(int(shown))
+            else:
+                cond, shown = "manual", False
+                assert all(blank(r[k]) for k in ("confidence_condition", "aid_label", "aid_correct"))
+            assert blank(r["aid_confidence"]) == blank(r["aid_p_correct"]) == (not shown)
             stimulus = LABELS[r["stimulus"].upper()]
             assert float(r["deadline_s"]) == DEADLINE_S and float(r["doms_thresh_nm"]) == THRESHOLD_NM
             assert (float(r["DOMS"]) < THRESHOLD_NM) == (stimulus == "BLACK")
@@ -126,8 +133,8 @@ def prepare(data_dir, output, include_pilot=False):
             else:
                 assert math.isfinite(rt) and 0 <= rt < DEADLINE_S
                 assert r["feedback"] == ("CORRECT" if response == stimulus else "INCORRECT")
-            aid = LABELS[r["aid_label"].upper()]
-            assert (r["aid_correct"] in ("1", "1.0", "TRUE")) == (aid == stimulus)
+            aid = LABELS[r["aid_label"].upper()] if aided else "NONE"
+            assert not aided or (r["aid_correct"] in ("1", "1.0", "TRUE")) == (aid == stimulus)
             observe = timeout or rt >= RT_MIN_S
             physical = strength(r)
             rows.append(dict(
@@ -135,14 +142,15 @@ def prepare(data_dir, output, include_pilot=False):
                 trials=t, task_block=position[block], block_trial=bt, block=block,
                 confidence_condition=cond, confidence_shown=int(shown),
                 aid_confidence="NA" if not shown else float(r["aid_confidence"]),
+                aid_p_correct="NA" if not shown else float(r["aid_p_correct"]),
                 S=stimulus, Aid=aid, R=response, rt="Inf" if timeout else rt, raw_rt=r["rt_s"],
-                source_stimulus=r["stimulus"], source_response=r["response"], source_aid=r["aid_label"],
+                source_stimulus=r["stimulus"], source_response=r["response"], source_aid=r["aid_label"] if aided else "NONE",
                 key_response1=r["key_conflict"], key_response2=r["key_nonconf"],
                 deadline=DEADLINE_S, timeout=int(timeout), observe=int(observe),
                 mask_reason="" if observe else ("nonpositive_rt" if rt <= 0 else "anticipatory_rt"),
                 strength_raw=physical, strength=(physical - mean) / sd,
                 time=(t - 1) / (n_sub - 1) if n_sub > 1 else 0.0, learn="NA",
-                feedback_available=int(not timeout), objective_aid_correct=int(aid == stimulus),
+                feedback_available=int(not timeout), objective_aid_correct=int(aid == stimulus) if aided else "NA",
                 personal_error=int(not timeout and response != stimulus),
                 stimulus_onset_s=r["stimulus_onset_s"], rt_timing_version=r["rt_timing_version"],
                 display_sync=r["display_sync"],

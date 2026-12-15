@@ -9,6 +9,7 @@ import argparse
 import csv
 import dataclasses
 import itertools
+import math
 import os
 from pathlib import Path
 import random
@@ -33,7 +34,7 @@ import atclab as task
 from test_response_timing import FakeTiming
 
 
-CONDITIONS = ("aligned", "over", "under")
+CONDITIONS = ("aligned", "under")
 
 
 def stats_for(schedule):
@@ -46,7 +47,7 @@ def stats_for(schedule):
 class ScheduleTests(unittest.TestCase):
     def test_exact_counts_full_and_pilot_blocks(self):
         rng = random.Random(11)
-        for n, n_correct in ((375, 300), (20, 16)):
+        for n, n_correct in ((400, 320), (20, 16)):
             for cond in ("none",) + CONDITIONS:
                 for _ in range(25):
                     sched = task.build_block_schedule(
@@ -59,7 +60,7 @@ class ScheduleTests(unittest.TestCase):
                     inc_conf = sum(1 for t in sched if t["is_conflict_target"] and not t["aid_correct"])
                     inc_non = sum(1 for t in sched if not t["is_conflict_target"] and not t["aid_correct"])
                     self.assertEqual(inc_conf + inc_non, n - n_correct)
-                    self.assertLessEqual(abs(inc_conf - inc_non), 1)
+                    self.assertEqual(inc_conf, inc_non)      # 40/40 in a full block
                     if cond == "none":
                         self.assertTrue(all(t["aid_confidence"] is None for t in sched))
                     else:
@@ -68,57 +69,90 @@ class ScheduleTests(unittest.TestCase):
     def test_unaided_schedule_balances_conflict_only(self):
         sched = task.build_block_schedule(300, automation_on=False, rng=random.Random(3))
         self.assertEqual(sum(t["is_conflict_target"] for t in sched), 150)
-        self.assertTrue(all(t["aid_correct"] is None and t["aid_confidence"] is None for t in sched))
+        self.assertTrue(all(t["aid_correct"] is None and t["aid_confidence"] is None
+                            and t["aid_p_correct"] is None for t in sched))
 
     def test_schedule_order_is_shuffled(self):
-        sched = task.build_block_schedule(375, automation_on=True, confidence_condition="aligned",
+        sched = task.build_block_schedule(400, automation_on=True, confidence_condition="aligned",
                                           rng=random.Random(5))
         first_errors = [i for i, t in enumerate(sched) if not t["aid_correct"]][:10]
-        self.assertNotEqual(first_errors, list(range(300, 310)))
+        self.assertNotEqual(first_errors, list(range(320, 330)))
 
 
 class ConfidenceTests(unittest.TestCase):
-    def test_class_means_formula(self):
+    def schedules(self, cond, n_blocks, n=400, seed=1):
+        rng = random.Random(seed)
+        return [t for _ in range(n_blocks)
+                for t in task.build_block_schedule(n, automation_on=True, confidence_condition=cond, rng=rng)]
+
+    def test_generating_distribution(self):
+        a, b = task.confidence_beta_params()
+        mean_u, var_u = a / (a + b), a * b / ((a + b) ** 2 * (a + b + 1))
+        self.assertAlmostEqual(.5 + .5 * mean_u, task.AID_ACCURACY)
+        self.assertAlmostEqual(.5 * var_u ** .5, task.CONFIDENCE_TRUE_SD)
+        # Mean of .5 + .5 * u**gamma for u ~ Beta(a, b): the conditions' target means.
         for cond in CONDITIONS:
-            spec = task.CONFIDENCE_CONDITIONS[cond]
-            m_c, m_i, d = task.confidence_class_means(spec["target_mean"], spec["sd"], aid_acc=.8)
-            self.assertAlmostEqual(.8 * m_c + .2 * m_i, spec["target_mean"])
-            self.assertAlmostEqual(m_c - m_i, d)
-            r = d * (.16 ** .5) / (spec["sd"] ** 2 + .16 * d ** 2) ** .5
-            self.assertAlmostEqual(r, task.CONFIDENCE_TARGET_R)
-            self.assertGreater(m_c, m_i)
+            g = task.CONFIDENCE_CONDITIONS[cond]["gamma"]
+            m = math.exp(math.lgamma(a + g) + math.lgamma(a + b) - math.lgamma(a) - math.lgamma(a + b + g))
+            self.assertAlmostEqual(100 * (.5 + .5 * m), task.CONFIDENCE_CONDITIONS[cond]["target_mean"], delta=.1)
+
+    def test_aligned_confidence_is_honest_in_every_band(self):
+        """Advice shown at x% is right about x% of the time, in every 10-point band."""
+        trials = self.schedules("aligned", 300)
+        for lo in range(50, 100, 10):
+            band = [t for t in trials if lo <= t["aid_confidence"] < lo + 10]
+            shown = sum(t["aid_confidence"] for t in band) / len(band)
+            right = 100 * sum(t["aid_correct"] for t in band) / len(band)
+            se = 100 * (.25 / len(band)) ** .5
+            self.assertLess(abs(shown - right), 4 * se + .3, (lo, len(band), shown, right))
+        for t in trials:
+            self.assertEqual(t["aid_confidence"],
+                             min(99, max(50, math.floor(100 * t["aid_p_correct"] + .5))))
+
+    def test_underconfident_shows_the_same_chances_lower(self):
+        trials = self.schedules("under", 60)
+        # The true chances are as in the aligned condition ...
+        self.assertAlmostEqual(sum(t["aid_p_correct"] for t in trials) / len(trials), task.AID_ACCURACY, delta=.01)
+        # ... every trial is shown at or below its true chance, in the same order ...
+        ranked = sorted(trials, key=lambda t: t["aid_p_correct"])
+        self.assertTrue(all(x["aid_confidence"] <= y["aid_confidence"] for x, y in zip(ranked, ranked[1:])))
+        self.assertTrue(all(t["aid_confidence"] <= 100 * t["aid_p_correct"] + .5 for t in trials))
+        # ... so advice is right more often than it says.
+        band = [t for t in trials if 60 <= t["aid_confidence"] < 70]
+        self.assertGreater(sum(t["aid_correct"] for t in band) / len(band), .78)
 
     def test_block_statistics_across_many_seeds(self):
         for cond in CONDITIONS:
             target = task.CONFIDENCE_CONDITIONS[cond]["target_mean"]
-            for n in (375, 20):
+            for n in (400, 20):
                 rng = random.Random(1000 + n)
-                for _ in range(200):
+                for _ in range(100):
                     sched = task.build_block_schedule(n, automation_on=True, confidence_condition=cond, rng=rng)
                     st = stats_for(sched)
                     self.assertLessEqual(abs(st["mean"] - target), task.CONFIDENCE_MEAN_TOLERANCE)
-                    self.assertGreaterEqual(st["r"], .88)
-                    self.assertLessEqual(st["r"], .92)
                     self.assertGreaterEqual(st["min"], 50)
                     self.assertLessEqual(st["max"], 99)
-                    self.assertGreater(st["mean_correct"], st["mean_incorrect"])
-                    vals = [t["aid_confidence"] for t in sched]
-                    self.assertTrue(all(float(v).is_integer() for v in vals))
+                    if n == 400:
+                        self.assertGreater(st["mean_correct"], st["mean_incorrect"])
+                        # Far below a correlation that would give errors away.
+                        self.assertTrue(.10 < st["r"] < .50, st["r"])
+                    self.assertTrue(all(isinstance(t["aid_confidence"], int) for t in sched))
 
-    def test_conditions_are_ordered_and_distinct(self):
-        rng = random.Random(9)
-        means = {c: stats_for(task.build_block_schedule(375, automation_on=True, confidence_condition=c, rng=rng))["mean"]
-                 for c in CONDITIONS}
-        self.assertLess(means["under"], means["aligned"])
-        self.assertLess(means["aligned"], means["over"])
+    def test_confidence_cannot_replace_judgement(self):
+        """No cutoff on the shown value beats simply following the aid by much."""
+        for cond in CONDITIONS:
+            trials = self.schedules(cond, 50)
+            best = max(sum((t["aid_confidence"] >= cut) == t["aid_correct"] for t in trials) / len(trials)
+                       for cut in range(50, 101))
+            self.assertLess(best, .82)
 
-    def test_confidence_requires_both_classes_and_known_condition(self):
+    def test_confidence_requires_a_known_condition(self):
         with self.assertRaises(ValueError):
-            task.generate_confidence_schedule([True] * 10, "aligned")
+            task.generate_confidence_schedule([], "aligned")
         with self.assertRaises(ValueError):
             task.generate_confidence_schedule([True, False], "bogus")
-        self.assertEqual(task.generate_confidence_schedule([True, False], "none"), [None, None])
-        self.assertEqual(task.generate_confidence_schedule([True, False], None), [None, None])
+        self.assertEqual(task.generate_confidence_schedule([True, False], "none"), [(None, None)] * 2)
+        self.assertEqual(task.generate_confidence_schedule([True, False], None), [(None, None)] * 2)
 
     def test_display_state(self):
         t = types.SimpleNamespace(aid_confidence=87, confidence_condition="aligned")
@@ -129,14 +163,14 @@ class ConfidenceTests(unittest.TestCase):
         t = types.SimpleNamespace(aid_confidence=None, confidence_condition=None)
         self.assertEqual(task.confidence_display_state(t), {"draw": False, "confidence": None})
         # A shown condition without a value is a schedule error, not an empty row.
-        t = types.SimpleNamespace(aid_confidence=None, confidence_condition="over")
+        t = types.SimpleNamespace(aid_confidence=None, confidence_condition="under")
         with self.assertRaises(ValueError):
             task.confidence_display_state(t)
 
 
 class ConfidenceRowFrameTests(unittest.TestCase):
-    """Trial frames: a confidence row under the aid label in the three shown
-    conditions, and none at all in AID_NOCONF."""
+    """Trial frames: a confidence row with its scale under the aid label in the two
+    shown conditions, none at all in AID_NOCONF, and the masked string in MANUAL."""
 
     @classmethod
     def setUpClass(cls):
@@ -174,13 +208,13 @@ class ConfidenceRowFrameTests(unittest.TestCase):
         return shown, hidden
 
     def draw_live(self, surface, trial, show_aid):
-        task.draw_response_frame(surface, self.font, self.info_font, trial, 41, 375, .5,
+        task.draw_response_frame(surface, self.font, self.info_font, trial, 41, 400, .5,
                                  0.0 if show_aid else float("inf"), False,
                                  self.aid_label_font, self.aid_font)
 
     def draw_screenshot(self, surface, trial, show_aid):
         task.draw_trial_frame_state(surface, self.font, self.info_font, trial, trial_idx=41,
-                                    total_trials=375, elapsed=.5, aid_label_font=self.aid_label_font,
+                                    total_trials=400, elapsed=.5, aid_label_font=self.aid_label_font,
                                     aid_font=self.aid_font, show_automation=show_aid)
 
     def test_confidence_row_only_in_shown_conditions(self):
@@ -188,9 +222,12 @@ class ConfidenceRowFrameTests(unittest.TestCase):
         _, label_rect = task.aid_banner_rects(self.aid_label_font, self.aid_font, label,
                                               task.ui(task.AID_BANNER_Y_BASE))
         below = pygame.Rect(0, label_rect.bottom, task.SCREEN_WIDTH, task.SCREEN_HEIGHT - label_rect.bottom)
-        conf_label_rect, bar_rect, _ = task.confidence_bar_layout(
+        row = task.confidence_bar_layout(
             self.aid_label_font, center_x=task.SCREEN_WIDTH // 2,
             top=label_rect.bottom + task.ui(task.CONF_BAR_GAP_BASE), value_text="100%")
+        row_parts = {"label": row["label"], "bar": row["bar"],
+                     **{text: rect for placed in row["ends"] for text, rect in placed}}
+        self.assertEqual(set(row_parts), {"label", "bar", "50%", "Guess", "100%", "Certain"})
 
         def pixels(surface, rect):
             return pygame.image.tobytes(surface.subsurface(rect), "RGB")
@@ -211,13 +248,52 @@ class ConfidenceRowFrameTests(unittest.TestCase):
                         # The aid label is drawn in every aided block.
                         self.assertNotEqual(pixels(with_aid, label_rect), pixels(without_aid, label_rect))
                         if shown_cond:
-                            # 'CONFIDENCE' label and bar below the aid label.
-                            self.assertNotEqual(pixels(with_aid, conf_label_rect),
-                                                pixels(without_aid, conf_label_rect))
-                            self.assertNotEqual(pixels(with_aid, bar_rect), pixels(without_aid, bar_rect))
+                            # 'CONFIDENCE', the bar and the end labels below the aid label.
+                            for part, rect in row_parts.items():
+                                self.assertNotEqual(pixels(with_aid, rect), pixels(without_aid, rect), part)
                         else:
                             # Nothing at all is drawn below the aid label.
                             self.assertEqual(pixels(with_aid, below), pixels(without_aid, below))
+
+
+    def test_scale_has_a_tick_every_ten_percent_inside_the_clear_zone(self):
+        row = task.confidence_bar_layout(self.aid_label_font, center_x=task.SCREEN_WIDTH // 2, top=100,
+                                         value_text="87%")
+        bar, ticks = row["bar"], row["ticks"]
+        self.assertEqual(task.CONF_SCALE_TICKS, (50, 60, 70, 80, 90, 100))
+        self.assertEqual((ticks[0], ticks[-1]), (bar.left, bar.right - 1))
+        gaps = [b - a for a, b in zip(ticks, ticks[1:])]
+        self.assertLessEqual(max(gaps) - min(gaps), 1)
+        ends = [rect for placed in row["ends"] for _, rect in placed]
+        self.assertTrue(all(row["bounds"].contains(r) for r in ends + [bar, row["label"], row["value"]]))
+        self.assertTrue(all(not r.colliderect(row["label"]) and not r.colliderect(row["value"]) for r in ends))
+        # Aircraft keep clear of the whole row, scale included.
+        layout = task.BannerClearLayout(self.info_font, self.aid_label_font, self.aid_font, 0.0)
+        _, label_rect = task.aid_banner_rects(self.aid_label_font, self.aid_font, "CONFLICT",
+                                              task.ui(task.AID_BANNER_Y_BASE))
+        drawn = pygame.Surface((task.SCREEN_WIDTH, task.SCREEN_HEIGHT))
+        bounds = task.draw_confidence_bar(drawn, self.aid_label_font, center_x=task.SCREEN_WIDTH // 2,
+                                          top=label_rect.bottom + task.ui(task.CONF_BAR_GAP_BASE), confidence=99)
+        self.assertTrue(task.aid_banner_clear_rect(layout).contains(bounds))
+        self.assertTrue(bounds.contains(drawn.get_bounding_rect()) or
+                        bounds.inflate(4, 4).contains(pygame.mask.from_threshold(
+                            drawn, (230, 230, 230), (40, 40, 40)).get_bounding_rects()[0]))
+
+    def test_manual_block_shows_the_masked_string_only(self):
+        block = next(b for b in task.BLOCKS if b["name"] == "MANUAL")
+        self.assertTrue(block["MASKED_AID_BANNER_ON"])
+        trial = dataclasses.replace(self.base_trial(), automation=None, aid_confidence=None,
+                                    confidence_condition=None)
+        banners = []
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(task, "AUTOMATION_ON", False))
+            stack.enter_context(patch.object(task, "MASKED_AID_BANNER_ON", True))
+            real = task.draw_aid_banner_top_center
+            stack.enter_context(patch.object(
+                task, "draw_aid_banner_top_center",
+                lambda *a, **k: banners.append((k["label"], k.get("confidence_state"))) or real(*a, **k)))
+            self.draw_live(pygame.Surface((task.SCREEN_WIDTH, task.SCREEN_HEIGHT)), trial, True)
+        self.assertEqual(banners, [("########", None)])
 
 
 class CounterbalanceTests(unittest.TestCase):
@@ -271,7 +347,7 @@ class PilotTests(unittest.TestCase):
         with patch.object(task, "STAIRCASE_ON", True):
             self.assertEqual(app._summary_exclusion_trials("CALIBRATION"), 10)
         full = self.make_app(False)
-        self.assertEqual([full._block_n_trials(b) for b in task.BLOCKS], [300, 375, 375, 375, 375])
+        self.assertEqual([full._block_n_trials(b) for b in task.BLOCKS], [300, 400, 400, 400, 400])
         self.assertEqual(full._summary_last_n("CALIBRATION"), 150)
 
     def test_pilot_filename_tag_and_calibration_isolation(self):
@@ -423,7 +499,7 @@ class BlockIntegrationTests(unittest.TestCase):
                 st = task.confidence_schedule_stats(confs, [r["aid_correct"] == 1 for r in rows])
                 target = task.CONFIDENCE_CONDITIONS[cond]["target_mean"]
                 self.assertLessEqual(abs(st["mean"] - target), .5)
-                self.assertTrue(.88 <= st["r"] <= .92)
+                self.assertEqual([r["aid_p_correct"] for r in rows], [p["aid_p_correct"] for p in planned])
             with tempfile.TemporaryDirectory() as td:
                 with patch.object(task, "RESULTS_DIR", td):
                     app.base_with_participant = lambda: "p005_20270301_101500_PILOT"
@@ -441,20 +517,44 @@ class BlockIntegrationTests(unittest.TestCase):
                 self.assertEqual(float(summ["aid_correct_planned_prop"]), .8)
                 self.assertEqual(float(summ["followed_aid_prop"]), .8)
                 if cond != "none":
-                    self.assertTrue(.88 <= float(summ["planned_r"]) <= .92)
+                    self.assertLessEqual(abs(float(summ["planned_mean"]) - float(summ["conf_target_mean"])), .5)
                     self.assertAlmostEqual(float(summ["realised_r"]), float(summ["planned_r"]), places=3)
+
+    def test_manual_block_rows_have_no_aid_fields(self):
+        app = self.run_block("MANUAL", AutoResponder(policy="truth"))
+        self.assertEqual(len(app.results), 20)
+        for r in app.results:
+            self.assertFalse({"aid_label", "aid_correct", "followed_aid", "confidence_condition",
+                              "aid_confidence", "aid_p_correct"} & set(r))
+            self.assertEqual((r["doms_mu_low"], r["doms_mu_high"]), (3.0, 7.0))   # calibrated difficulty
+        self.assertEqual(sum(r["is_conflict"] for r in app.results), 10)
+        self.assertIsNone(app.compute_confidence_summary(block_name="MANUAL", block_order=2))
+        self.assertEqual(task.get_postblock_slider_items("MANUAL"), task.SLIDER_ITEMS_MANUAL)
+        for name in task.AIDED_BLOCK_NAMES:
+            self.assertIs(task.get_postblock_slider_items(name), task.SLIDER_ITEMS_AUTOMATION)
+
+    def test_post_block_slider_wording(self):
+        """Same wording in all four Semester 1 2027 tasks; own accuracy after manual blocks only."""
+        self.assertEqual(list(task.ACCURACY_SLIDER_ANCHORS), [
+            (0, "All incorrect"), (50, "Half correct and half incorrect\n(guessing at random)"), (100, "All correct")])
+        self.assertEqual([(i["key"], i["question"]) for i in task.SLIDER_ITEMS_MANUAL], [
+            ("perc_self_correct",
+             "For your responses, what percentage do you think were correct in the preceding block of trials?")])
+        self.assertEqual([(i["key"], i["question"]) for i in task.SLIDER_ITEMS_AUTOMATION], [
+            ("perc_auto_correct", "For the automation's recommendations, what percentage do you think were correct "
+                                  "in the preceding block of trials?")])
 
     def test_aid_following_policy_and_full_size_block(self):
         timing = AutoResponder(policy="aid")
-        app = self.run_block("AID_OVER", timing, pilot=False)
+        app = self.run_block("AID_UNDER", timing, pilot=False)
         rows = app.results
-        self.assertEqual(len(rows), 375)
-        self.assertEqual(sum(int(r["aid_correct"]) for r in rows), 300)
+        self.assertEqual(len(rows), 400)
+        self.assertEqual(sum(int(r["aid_correct"]) for r in rows), 320)
         self.assertTrue(all(r["followed_aid"] == 1 for r in rows))
-        self.assertEqual(sum(r["correct"] for r in rows), 300)
+        self.assertEqual(sum(r["correct"] for r in rows), 320)
         st = task.confidence_schedule_stats([r["aid_confidence"] for r in rows],
                                             [r["aid_correct"] == 1 for r in rows])
-        self.assertLessEqual(abs(st["mean"] - 95), .5)
+        self.assertLessEqual(abs(st["mean"] - 65), .5)
 
 
 class SessionIntegrationTests(unittest.TestCase):
@@ -468,7 +568,7 @@ class SessionIntegrationTests(unittest.TestCase):
     def tearDownClass(cls):
         pygame.quit()
 
-    def run_session(self, td, pid=6):
+    def run_session(self, td, pid=6, likert_calls=None):
         timing = AutoResponder(policy="truth")
         app = bare_app(timing, pid=pid, pilot=True)
         app.counterbalance = None
@@ -489,6 +589,8 @@ class SessionIntegrationTests(unittest.TestCase):
                 ("run_postblock_slider_questions", slider),
                 ("run_questionnaire_intro_screen", lambda *a, **k: {"quit": False}),
                 ("run_postblock_questionnaire", likert),
+                ("run_likert_question", lambda *a, **k: (likert_calls if likert_calls is not None else []).append(
+                    a[3]["key"]) or 4),
                 ("run_experiment_complete_screen", lambda *a, **k: None),
             ):
                 stack.enter_context(patch.object(task, name, value))
@@ -516,13 +618,13 @@ class SessionIntegrationTests(unittest.TestCase):
             self.assertTrue(all("_PILOT_" in n for n in names))
             for i, b in enumerate(expected_order, 1):
                 self.assertTrue(any(n.endswith(f"_b{i:02d}_{b}.csv") for n in names), b)
-            self.assertEqual(sum(n.endswith("_CONFIDENCE_SUMMARY.csv") for n in names), 4)
+            self.assertEqual(sum(n.endswith("_CONFIDENCE_SUMMARY.csv") for n in names), 3)
             self.assertTrue(any(n.endswith("_b00_ALL.csv") for n in names))
             self.assertTrue(any(n.endswith("_b00_POSTBLOCK_ALL.csv") for n in names))
             self.assertTrue(any(n.endswith("_b00_POSTBLOCK_SLIDERS_ALL.csv") for n in names))
             with open(next(out.glob("*_b00_POSTBLOCK_ALL.csv"))) as f:
                 likert_blocks = {r["block"] for r in csv.DictReader(f)}
-            self.assertEqual(likert_blocks, set(task.MAIN_BLOCK_NAMES))
+            self.assertEqual(likert_blocks, set(task.AIDED_BLOCK_NAMES))
             with open(next(out.glob("*_b00_ALL.csv"))) as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), 120)
@@ -549,14 +651,54 @@ class SessionIntegrationTests(unittest.TestCase):
                         "followed_aid", "counterbalance_row", "condition_order_idx"):
                 self.assertIn(col, coll[0])
             shown = [r for r in coll if r["aid_confidence_shown"] == "1"]
-            self.assertEqual(len(shown), 60)
+            self.assertEqual(len(shown), 40)
             with (dest / "data_aid_confidence_summary.csv").open() as f:
                 summ = list(csv.DictReader(f))
-            self.assertEqual(sorted(r["block"] for r in summ), sorted(task.MAIN_BLOCK_NAMES))
+            self.assertEqual(sorted(r["block"] for r in summ), sorted(task.AIDED_BLOCK_NAMES))
             with (dest / "data_aid_confidence_postblock_all.csv").open() as f:
-                self.assertEqual(len(list(csv.DictReader(f))), 4)
+                self.assertEqual(len(list(csv.DictReader(f))), 3)
             with (dest / "data_aid_confidence_sliders_all.csv").open() as f:
                 self.assertEqual(len(list(csv.DictReader(f))), 5)
+            with (dest / "data_aid_confidence_propensity.csv").open() as f:
+                prop = list(csv.DictReader(f))
+            self.assertEqual([r["item_key"] for r in prop], [i["key"] for i in task.PROPENSITY_ITEMS])
+            self.assertEqual({r["response"] for r in prop}, {"4"})
+            self.assertEqual([r["response_scored"] for r in prop], ["4", "2", "4", "4", "4", "4"])
+
+    def test_propensity_is_asked_once_per_participant(self):
+        with tempfile.TemporaryDirectory() as td:
+            first, again, real_file = [], [], []
+            self.run_session(td, pid=7, likert_calls=first)
+            self.assertEqual(first, [i["key"] for i in task.PROPENSITY_ITEMS])
+            self.run_session(td, pid=7, likert_calls=again)
+            self.assertEqual(again, [])
+            # Answers from a non-pilot run do not count for a pilot session.
+            for p in Path(td).glob("*_PROPENSITY.csv"):
+                p.rename(Path(td) / "results_p007_20270301_101500_PROPENSITY.csv")
+            self.run_session(td, pid=7, likert_calls=real_file)
+            self.assertEqual(len(real_file), len(task.PROPENSITY_ITEMS))
+
+    def test_propensity_only_mode(self):
+        """--propensity saves the six answers and runs no trials."""
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            enter = stack.enter_context
+            enter(patch.object(sys, "argv", ["atclab.py", "--propensity"]))
+            enter(patch.object(task, "RESULTS_DIR", td))
+            enter(patch.object(task, "run_participant_number_screen", lambda *a, **k: {"participant": 12}))
+            intro = enter(patch.object(task, "run_questionnaire_intro_screen", return_value={"quit": False}))
+            enter(patch.object(task, "run_likert_question", lambda *a, **k: 5))
+            enter(patch.object(task, "PsychtoolboxKeyboard", side_effect=AssertionError("no response queue needed")))
+            enter(patch.object(task.ATCLabApp, "run", side_effect=AssertionError("no session")))
+            enter(patch.object(pygame, "quit", lambda: None))
+            task.main()
+            self.assertEqual(intro.call_args.kwargs["title"], "ABOUT YOU")
+            files = list(Path(td).iterdir())
+            self.assertEqual(len(files), 1)
+            self.assertRegex(files[0].name, r"^results_p012_\d{8}_\d{6}_PROPENSITY\.csv$")
+            with files[0].open() as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([r["response_scored"] for r in rows], ["5", "1", "5", "5", "5", "5"])
+            self.assertEqual({(r["participant_id"], r["pilot"]) for r in rows}, {("12", "0")})
 
 
 if __name__ == "__main__":

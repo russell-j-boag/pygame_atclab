@@ -59,13 +59,17 @@ chk(!anyNA(d$subjects) && all(d$task == "atc") && all(d$deadline == m$observatio
 chk(all(is.na(d$learn)), "learn is NA (no advice-learning signal)")
 chk(all(is.finite(d$strength)) && all(is.finite(d$time)) && all(d$time >= 0 & d$time <= 1),
     "strength finite; time in [0, 1]")
-chk(all(d$S %in% response_levels) && all(d$Aid %in% response_levels), "S and Aid in {BLACK, WHITE} (all modelled trials aided)")
+manual <- d$confidence_condition == "manual"
+chk(all(d$S %in% response_levels) && all(d$Aid[!manual] %in% response_levels) && all(d$Aid[manual] == "NONE"),
+    "S in {BLACK, WHITE}; Aid in {BLACK, WHITE} on aided trials and NONE in the MANUAL block")
 chk(all(d$timeout | d$R %in% response_levels), "R in {BLACK, WHITE} unless timeout")
 chk(all(d$timeout | (is.finite(d$rt) & d$rt <= d$deadline)), "answered rt finite and <= deadline")
 chk(all(d$observe == (d$timeout | d$rt >= 0.2)), "observe == timeout | rt >= 0.2")
 chk(all(!d$timeout | (is.infinite(d$rt) & is.na(d$R))), "timeouts: rt == Inf and R missing (right-censored)")
-chk(all(d$confidence_condition %in% c("none", "aligned", "over", "under")), "confidence_condition in {none, aligned, over, under}")
+chk(all(d$confidence_condition %in% c("manual", "none", "aligned", "under")),
+    "confidence_condition in {manual, none, aligned, under}")
 chk(all((d$confidence_shown == 1) == !is.na(d$aid_confidence)), "aid_confidence present iff shown")
+chk(all(is.na(d$aid_p_correct) == is.na(d$aid_confidence)), "aid_p_correct present iff aid_confidence is")
 z <- m$scaling$atc$z_bounds
 for (x in split(d, d$subjects)) {
   s <- x$subjects[1]

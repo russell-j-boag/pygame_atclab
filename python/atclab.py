@@ -64,54 +64,52 @@ DOMS_EPS_NM = 1e-6       # small buffer to avoid 5nm exactly
 # ---------------- Experiment design: aid confidence -----------------------
 #
 # Calibration (unaided DOMS-gap staircase targeting 80%) is followed by four
-# aided blocks. The aid is 80% accurate in every aided block; the blocks differ
-# only in the trial-wise confidence the aid displays:
-#   AID_NOCONF  - no confidence information (no confidence row: the aid label only)
-#   AID_ALIGNED - confidence mean 80% (matches the aid's true accuracy)
-#   AID_OVER    - confidence mean 95% (overconfident)
-#   AID_UNDER   - confidence mean 65% (underconfident)
-# In every confidence block, confidence correlates ~.90 with aid correctness.
+# counterbalanced blocks at each person's calibrated difficulty:
+#   MANUAL      - no aid; the banner shows only a masked '########' string
+#   AID_NOCONF  - aid without confidence (no confidence row: the aid label only)
+#   AID_ALIGNED - aid with honest confidence: advice shown at x% is right x% of the time (mean 80%)
+#   AID_UNDER   - aid with the same confidence squeezed downwards (underconfident; mean 65%)
+# The aid is 80% accurate in every aided block.
 
 CALIBRATION_N_TRIALS = 300
-AIDED_BLOCK_N_TRIALS = 375
+MAIN_BLOCK_N_TRIALS = 400
 AID_ACCURACY = 0.80
 
 # --pilot shortens the session for end-to-end checks (schedules stay exact).
 PILOT_CALIBRATION_N_TRIALS = 40
-PILOT_AIDED_BLOCK_N_TRIALS = 20
+PILOT_MAIN_BLOCK_N_TRIALS = 20
 PILOT_CALIB_EXCLUDE_FIRST = 10
 PILOT_CALIB_SUMMARY_LAST_N = 20
 PILOT_FILE_TAG = "PILOT"
 
-CONFIDENCE_TARGET_R = 0.90       # point-biserial r(confidence, aid correct)
-CONFIDENCE_R_TOLERANCE = 0.02    # accepted block-realised r: target +/- tolerance
-CONFIDENCE_MEAN_TOLERANCE = 0.5  # accepted block-realised mean: target +/- tolerance
+# Each trial of a confidence block has a true chance that its advice is right,
+# p = .5 + .5u, with u ~ Beta and mean(p) = AID_ACCURACY. p is drawn given the
+# trial's scheduled correctness, so the exact correct/incorrect counts stay and
+# P(advice right | p) = p. Displayed confidence is 100 * (.5 + .5 * u**gamma):
+# gamma = 1 shows p itself (aligned); gamma > 1 keeps the trial order but lowers
+# the values (underconfident). See generate_confidence_schedule().
+CONFIDENCE_TRUE_SD = 0.12        # SD of p across trials
+CONFIDENCE_MEAN_TOLERANCE = 0.5  # accepted block mean of the displayed values: target +/- tolerance
 CONFIDENCE_MIN = 50              # displayed confidence range (integer %)
 CONFIDENCE_MAX = 99
 
-# Per-condition generating settings. "sd" is the within-class SD of confidence
-# (same for aid-correct and aid-incorrect trials). The correct/incorrect gap is
-# derived from sd, the aid accuracy and CONFIDENCE_TARGET_R so that r ~= .90
-# while values stay inside [CONFIDENCE_MIN, CONFIDENCE_MAX]; see
-# confidence_class_means().
 CONFIDENCE_CONDITIONS = {
-    "none":    {"shown": False, "target_mean": None, "sd": None},
-    "aligned": {"shown": True,  "target_mean": 80.0, "sd": 4.5},
-    "over":    {"shown": True,  "target_mean": 95.0, "sd": 1.3},
-    "under":   {"shown": True,  "target_mean": 65.0, "sd": 2.4},
+    "none":    {"shown": False, "target_mean": None, "gamma": None},
+    "aligned": {"shown": True,  "target_mean": 80.0, "gamma": 1.0},
+    "under":   {"shown": True,  "target_mean": 65.0, "gamma": 3.2},
 }
 
-MAIN_BLOCK_NAMES = ("AID_NOCONF", "AID_ALIGNED", "AID_OVER", "AID_UNDER")
+MAIN_BLOCK_NAMES = ("MANUAL", "AID_NOCONF", "AID_ALIGNED", "AID_UNDER")
+AIDED_BLOCK_NAMES = ("AID_NOCONF", "AID_ALIGNED", "AID_UNDER")
 CONFIDENCE_CONDITION_BY_BLOCK = {
     "AID_NOCONF": "none",
     "AID_ALIGNED": "aligned",
-    "AID_OVER": "over",
     "AID_UNDER": "under",
 }
 
 # ---------------- Counterbalancing ----------------------------------------
 #
-# Full factorial: 24 orders of the four aided blocks x 2 key mappings = 48 rows.
+# Full factorial: 24 orders of the four main blocks x 2 key mappings = 48 rows.
 # Orders are arranged as six consecutive 4-row Latin squares (left cosets of the
 # Klein four-group, which acts regularly on the four conditions), so every
 # consecutive set of 4 participants is position-balanced. Key mappings alternate
@@ -170,7 +168,7 @@ def counterbalance_allocation_for_participant(participant_id: int) -> Dict[str, 
 def _aided_block(name: str) -> Dict[str, Any]:
     return dict(
         name=name,
-        N_TRIALS=AIDED_BLOCK_N_TRIALS,
+        N_TRIALS=MAIN_BLOCK_N_TRIALS,
         AUTOMATION_ON=True,
         AUTOMATION_ACC=AID_ACCURACY,
         CONFIDENCE_CONDITION=CONFIDENCE_CONDITION_BY_BLOCK[name],
@@ -182,6 +180,26 @@ def _aided_block(name: str) -> Dict[str, Any]:
         SHOW_BLOCK_FEEDBACK=True,
         RESET_STAIRCASE=False,             # not used (staircase off), but harmless
         DRT_ON=False,
+    )
+
+
+def _manual_block() -> Dict[str, Any]:
+    """Unaided block at the calibrated difficulty; a masked string fills the banner."""
+    return dict(
+        name="MANUAL",
+        N_TRIALS=MAIN_BLOCK_N_TRIALS,
+        AUTOMATION_ON=False,               # automation off
+        AUTOMATION_ACC=1.0,                # not used (automation off), but harmless
+        CONFIDENCE_CONDITION=None,
+        STAIRCASE_ON=False,                # staircase off
+        TARGET_ACC=0.80,                   # not used (staircase off), but harmless
+        TRIAL_FEEDBACK_ON=True,
+        FIXATION_ON=True,
+        ENABLE_POSTBLOCK_QUESTIONS=False,  # trust questions follow aided blocks only
+        SHOW_BLOCK_FEEDBACK=True,
+        RESET_STAIRCASE=False,             # not used (staircase off), but harmless
+        DRT_ON=False,
+        MASKED_AID_BANNER_ON=True,
     )
 
 
@@ -201,7 +219,7 @@ BLOCKS = [
         RESET_STAIRCASE=True,
         DRT_ON=False,
     ),
-    *[_aided_block(name) for name in MAIN_BLOCK_NAMES],
+    *[_aided_block(name) if name in AIDED_BLOCK_NAMES else _manual_block() for name in MAIN_BLOCK_NAMES],
 ]
 
 # ---------------- Block instructions -------------------------------------
@@ -220,8 +238,8 @@ _AID_INTRO_SLIDE = {
 _AID_RESPONSIBILITY_SLIDE = {
     "title": "",
     "body": (
-        "The automation is not perfect, and it will sometimes make incorrect recommendations. "
-        "In the event that the automation makes an incorrect recommendation, it is essential that you perform the correct action. "
+        "Although the automation is very good, it is not perfect, and it will sometimes make incorrect recommendations. "
+        "You are free to agree or disagree with it on any trial. "
         "Remember that deciding whether a pair is a conflict or non-conflict is your responsibility."
     ),
 }
@@ -229,10 +247,21 @@ _AID_RESPONSIBILITY_SLIDE = {
 _CONFIDENCE_SHOWN_SLIDE = {
     "title": "",
     "body": (
-        "In this block, the automation will also show how confident it is that its recommendation is correct. "
-        "The bar below the recommendation is filled according to the automation's confidence, "
-        "from 50% (an empty bar: a guess) to 100% (a full bar: certain). "
-        "The number beside the bar shows the same confidence value."
+        "In this block, the automation will also show how confident it is that its recommendation is correct, "
+        "from 50% to 100%. "
+        "50% means it is guessing, no better than a coin toss. 100% means it is certain. "
+        "For example, 70% means the automation estimates it would be right about 7 times out of 10 "
+        "on trials like this."
+    ),
+}
+
+_CONFIDENCE_RESET_SLIDE = {
+    "title": "",
+    "body": (
+        "The automation's confidence can vary from trial to trial. "
+        "Its accuracy is the same in every block where it gives advice, "
+        "but how confident it says it is can differ between blocks. "
+        "Please judge its confidence afresh in this block."
     ),
 }
 
@@ -244,6 +273,9 @@ _CONFIDENCE_HIDDEN_SLIDE = {
     ),
 }
 
+_CONFIDENCE_BLOCK_SLIDES = [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _CONFIDENCE_RESET_SLIDE,
+                            _AID_RESPONSIBILITY_SLIDE]
+
 BLOCK_INSTRUCTIONS = {
     "CALIBRATION": [
         {
@@ -254,10 +286,18 @@ BLOCK_INSTRUCTIONS = {
             ),
         },
     ],
+    "MANUAL": [
+        {
+            "title": "MANUAL BLOCK",
+            "body": (
+                "In this block there is no decision aid: you will make every judgement on your own. "
+                "There is simply a string '########' at the top of the display, which you should ignore."
+            ),
+        },
+    ],
     "AID_NOCONF": [_AID_INTRO_SLIDE, _CONFIDENCE_HIDDEN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
-    "AID_ALIGNED": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
-    "AID_OVER": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
-    "AID_UNDER": [_AID_INTRO_SLIDE, _CONFIDENCE_SHOWN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
+    "AID_ALIGNED": _CONFIDENCE_BLOCK_SLIDES,
+    "AID_UNDER": _CONFIDENCE_BLOCK_SLIDES,
 }
 
 
@@ -304,6 +344,11 @@ CONF_BAR_OUTLINE_COLOR = (230, 230, 230)
 CONF_BAR_FILL_COLOR = (190, 190, 190)
 CONF_BAR_TRACK_COLOR = (45, 45, 45)
 CONF_BAR_WIDEST_VALUE_TEXT = "100%"  # banner clearance reserves room for this value text
+# Scale under the bar: a tick every 10%, labels at the two ends only
+CONF_SCALE_TICKS = (50, 60, 70, 80, 90, 100)
+CONF_SCALE_TICK_LEN_BASE = 6
+CONF_SCALE_FONT_BASE = 16
+CONF_SCALE_END_LABELS = ((50, "50%", "Guess"), (100, "100%", "Certain"))
 
 # Aid banner position, and the clearance every trial's aircraft keep from it
 # (see aid_banner_clear_rect / trial_clears_banner)
@@ -312,7 +357,7 @@ INFO_BOX_OFFSET_BASE = 80           # symbol-to-info-block offset (base px; ui()
 BANNER_CLEAR_PAD_BASE = 10          # margin around each aircraft (base px; ui()'d)
 BANNER_CLEAR_MAX_ATTEMPTS = 5000    # geometry re-draws per trial before giving up
 
-# ---------------- Masked aid banner (for MANUAL blocks) ------------------
+# ---------------- Masked aid banner (MANUAL block) -----------------------
 
 MASKED_AID_BANNER_ON   = False
 MASKED_AID_BANNER_TEXT = "########"
@@ -385,9 +430,12 @@ FIX_THICKNESS  = FIX_THICKNESS_BASE
 
 ENABLE_POSTBLOCK_SLIDERS = True
 
+# Question, label and questionnaire wording is identical in all four Semester 1
+# 2027 tasks (confidence, complementarity, ATC and virus eye tracking). Own
+# accuracy is asked after manual blocks only (decided 2026-12-15).
 ACCURACY_SLIDER_ANCHORS = [
     (0,   "All incorrect"),
-    (50,  "Half correct and half incorrect"),
+    (50,  "Half correct and half incorrect\n(guessing at random)"),
     (100, "All correct"),
 ]
 
@@ -403,11 +451,6 @@ SLIDER_ITEMS_AUTOMATION = [
     {
         "key": "perc_auto_correct",
         "question": "For the automation's recommendations, what percentage do you think were correct in the preceding block of trials?",
-        "anchors": ACCURACY_SLIDER_ANCHORS,
-    },
-    {
-        "key": "perc_self_correct",
-        "question": "For your responses, what percentage do you think were correct in the preceding block of trials?",
         "anchors": ACCURACY_SLIDER_ANCHORS,
     },
 ]
@@ -451,6 +494,37 @@ QUESTION_ITEMS = [
         "right_anchor": "Strongly agree",
     },
 ]
+
+# ---------------- Propensity to trust (once, before the task) ------------
+#
+# Merritt et al. (2013), six items, 1-5 agreement, fixed order. Higher scored
+# values mean a higher propensity to trust machines; reverse-scored items are
+# recoded in response_scored. Keep identical in pygame_complementarity.
+
+PROPENSITY_ITEMS = [
+    {"key": "ptt_usually_trust", "reverse": False,
+     "question": "I usually trust machines until there is a reason not to."},
+    {"key": "ptt_distrust", "reverse": True,
+     "question": "For the most part, I distrust machines."},
+    {"key": "ptt_rely", "reverse": False,
+     "question": "In general, I would rely on a machine to assist me."},
+    {"key": "ptt_tendency", "reverse": False,
+     "question": "My tendency to trust machines is high."},
+    {"key": "ptt_easy", "reverse": False,
+     "question": "It is easy for me to trust machines to do their job."},
+    {"key": "ptt_little_knowledge", "reverse": False,
+     "question": "I am likely to trust a machine even when I have little knowledge about it."},
+]
+PROPENSITY_INTRO_TITLE = "ABOUT YOU"
+PROPENSITY_INTRO_BODY = (
+    "Before you begin, please tell us how you feel about machines in general. "
+    "For each item, the scale ranges from strongly disagree to strongly agree. "
+    "Please indicate how much you agree or disagree with the following statements "
+    "by dragging the slider."
+)
+PROPENSITY_FILE_SUFFIX = "_PROPENSITY.csv"
+PROPENSITY_FIELDS = ["participant_id", "run_timestamp", "pilot", "item_idx", "item_key",
+                     "question", "response", "reverse_scored", "response_scored"]
 
 # ---------------- Inter-trial question settings --------------------------
 
@@ -620,8 +694,10 @@ class TrialSpec:
     auto_fail_prop: Optional[float] = None
     auto_delay: Optional[float] = None
     context_id: Optional[int] = None
-    # Aid confidence (integer %, None when not shown) and the block's condition
+    # Aid confidence (integer %, None when not shown), the trial's true chance that
+    # the advice is right, and the block's condition
     aid_confidence: Optional[int] = None
+    aid_p_correct: Optional[float] = None
     confidence_condition: Optional[str] = None
 
     # Staircase diagnostics
@@ -674,7 +750,7 @@ ALL_RESULT_FIELDS = [
 
     # aid confidence
     "confidence_condition", "aid_confidence", "aid_confidence_shown",
-    "conf_target_mean", "conf_target_r", "followed_aid",
+    "conf_target_mean", "aid_p_correct", "followed_aid",
 
     # PM
     "is_PM", "PM_prop",
@@ -985,26 +1061,35 @@ def _round_half_random(x: float, rng) -> int:
     return int(lo + (1 if frac > 0.5 else 0))
 
 
-def confidence_class_means(target_mean: float, sd: float,
-                           aid_acc: float = AID_ACCURACY,
-                           r: float = CONFIDENCE_TARGET_R) -> tuple:
-    """
-    Class means of displayed confidence for aid-correct and aid-incorrect trials.
+def confidence_beta_params(mean: float = AID_ACCURACY, sd: float = CONFIDENCE_TRUE_SD) -> tuple:
+    """(a, b) of u ~ Beta such that p = .5 + .5u has this mean and SD."""
+    mu, var = 2.0 * float(mean) - 1.0, (2.0 * float(sd)) ** 2
+    k = mu * (1.0 - mu) / var - 1.0
+    if not (0.0 < mu < 1.0) or k <= 0.0:
+        raise ValueError("No Beta distribution has this mean and SD on the 50-100% scale.")
+    return mu * k, (1.0 - mu) * k
 
-    With aid accuracy p (q = 1 - p), a common within-class SD `sd`, and a gap d
-    between the class means, the point-biserial correlation between confidence
-    and aid correctness is r = d*sqrt(pq) / sqrt(sd^2 + pq*d^2), so
-        d = sd * r / sqrt(pq * (1 - r^2)).
-    The class means are placed so the overall mean equals target_mean:
-        M_correct = target_mean + q*d,   M_incorrect = target_mean - p*d.
-    Returns (M_correct, M_incorrect, d).
+
+def draw_p_correct(aid_correct: bool, rng, params: Optional[tuple] = None) -> float:
     """
-    p = float(aid_acc)
-    q = 1.0 - p
-    if not (0.0 < p < 1.0):
-        raise ValueError("aid_acc must be strictly between 0 and 1 for a confidence schedule")
-    d = float(sd) * float(r) / math.sqrt(p * q * (1.0 - float(r) ** 2))
-    return float(target_mean) + q * d, float(target_mean) - p * d, d
+    A trial's true chance that the advice is right, p = .5 + .5u, given whether
+    it is right. Sampling u from its posterior (prior Beta(a, b), P(right) = p)
+    makes P(right | p) = p over trials. Right: density proportional to
+    (1 + u) * Beta(u; a, b), a mixture of Beta(a, b) and Beta(a + 1, b).
+    Wrong: Beta(a, b + 1).
+    """
+    a, b = confidence_beta_params() if params is None else params
+    if aid_correct:
+        u = rng.betavariate(a if rng.random() < 1.0 / (1.0 + a / (a + b)) else a + 1.0, b)
+    else:
+        u = rng.betavariate(a, b + 1.0)
+    return round(0.5 + 0.5 * u, 6)
+
+
+def displayed_confidence(p_correct: float, gamma: float) -> int:
+    """Integer % shown for a trial: p itself when gamma is 1, lower when gamma > 1."""
+    u = clamp(2.0 * float(p_correct) - 1.0, 0.0, 1.0)
+    return int(clamp(_round_half_up(100.0 * (0.5 + 0.5 * u ** float(gamma))), CONFIDENCE_MIN, CONFIDENCE_MAX))
 
 
 def confidence_schedule_stats(confidences: List[Optional[float]],
@@ -1039,64 +1124,42 @@ def confidence_schedule_stats(confidences: List[Optional[float]],
 
 
 def generate_confidence_schedule(aid_correct: List[bool], condition: Optional[str],
-                                 rng=None, max_attempts: int = 5000) -> List[Optional[int]]:
+                                 rng=None, max_attempts: int = 5000) -> List[tuple]:
     """
-    Trial-wise integer confidence (CONFIDENCE_MIN..CONFIDENCE_MAX) for a block's
-    aid-correctness schedule, or all None when the condition shows no confidence.
+    Trial-wise (displayed confidence, true chance of being right) for a block's
+    aid-correctness schedule, or (None, None) when the condition shows no
+    confidence. Displayed values are integers in CONFIDENCE_MIN..CONFIDENCE_MAX.
 
-    Values are drawn per class (aid correct / incorrect) from a normal with the
-    class mean from confidence_class_means() and the condition's SD; each class's
-    draws are standardised so the class mean and SD are exact before clipping and
-    rounding. Draws are rejected until the block's own values have
-    mean = target +/- CONFIDENCE_MEAN_TOLERANCE and
-    r = CONFIDENCE_TARGET_R +/- CONFIDENCE_R_TOLERANCE.
+    Each trial's p comes from draw_p_correct() and is displayed through the
+    condition's gamma. Whole blocks are redrawn until the displayed mean is
+    within CONFIDENCE_MEAN_TOLERANCE of the condition's target mean.
     """
     if rng is None:
         rng = random
     flags = [bool(a) for a in aid_correct]
     n = len(flags)
     if condition is None:
-        return [None] * n
+        return [(None, None)] * n
     if condition not in CONFIDENCE_CONDITIONS:
         raise ValueError(f"Unknown confidence condition {condition!r}")
     spec = CONFIDENCE_CONDITIONS[condition]
     if not spec["shown"]:
-        return [None] * n
-
-    n_correct = sum(flags)
-    n_incorrect = n - n_correct
-    if n_correct == 0 or n_incorrect == 0:
-        raise ValueError("A confidence schedule needs both aid-correct and aid-incorrect trials.")
+        return [(None, None)] * n
+    if n == 0:
+        raise ValueError("A confidence schedule needs at least one trial.")
 
     target_mean = float(spec["target_mean"])
-    sd = float(spec["sd"])
-    m_correct, m_incorrect, _ = confidence_class_means(target_mean, sd, aid_acc=n_correct / n)
-
-    def _class_draws(k: int, mu: float) -> List[float]:
-        z = [rng.gauss(0.0, 1.0) for _ in range(k)]
-        if k >= 2:
-            zm = sum(z) / k
-            zs = math.sqrt(sum((v - zm) ** 2 for v in z) / k)
-            z = [(v - zm) / zs for v in z] if zs > 0 else [0.0] * k
-        else:
-            z = [0.0] * k
-        return [mu + sd * v for v in z]
-
+    gamma = float(spec["gamma"])
+    params = confidence_beta_params()
     for _ in range(int(max_attempts)):
-        draws_c = iter(_class_draws(n_correct, m_correct))
-        draws_i = iter(_class_draws(n_incorrect, m_incorrect))
-        values = []
-        for flag in flags:
-            raw = next(draws_c) if flag else next(draws_i)
-            values.append(int(clamp(_round_half_up(raw), CONFIDENCE_MIN, CONFIDENCE_MAX)))
-        stats = confidence_schedule_stats(values, flags)
-        if (abs(stats["mean"] - target_mean) <= CONFIDENCE_MEAN_TOLERANCE
-                and abs(stats["r"] - CONFIDENCE_TARGET_R) <= CONFIDENCE_R_TOLERANCE):
-            return values
+        ps = [draw_p_correct(flag, rng, params) for flag in flags]
+        values = [displayed_confidence(p, gamma) for p in ps]
+        if abs(sum(values) / n - target_mean) <= CONFIDENCE_MEAN_TOLERANCE:
+            return list(zip(values, ps))
 
     raise RuntimeError(
         f"Could not generate a confidence schedule for condition {condition!r} "
-        f"within {max_attempts} attempts (n={n}, n_correct={n_correct})."
+        f"within {max_attempts} attempts (n={n}, n_correct={sum(flags)})."
     )
 
 
@@ -1111,7 +1174,7 @@ def build_block_schedule(n_trials: int, *, automation_on: bool,
     - Aid correctness (aided blocks): exactly round(n * aid_acc) correct trials,
       with aid errors split across conflict/non-conflict in proportion to class size.
     - Aid confidence: generate_confidence_schedule() for the block's condition.
-    Returns a list of dicts with keys is_conflict_target, aid_correct, aid_confidence.
+    Returns a list of dicts with keys is_conflict_target, aid_correct, aid_confidence, aid_p_correct.
     """
     if rng is None:
         rng = random
@@ -1124,7 +1187,8 @@ def build_block_schedule(n_trials: int, *, automation_on: bool,
     if not automation_on:
         flags = [True] * n_conf + [False] * n_non
         rng.shuffle(flags)
-        return [{"is_conflict_target": c, "aid_correct": None, "aid_confidence": None} for c in flags]
+        return [{"is_conflict_target": c, "aid_correct": None, "aid_confidence": None, "aid_p_correct": None}
+                for c in flags]
 
     n_correct = _round_half_up(n * float(aid_acc))
     n_incorrect = n - n_correct
@@ -1147,8 +1211,9 @@ def build_block_schedule(n_trials: int, *, automation_on: bool,
     confidences = generate_confidence_schedule(
         [t["aid_correct"] for t in trials], confidence_condition, rng=rng
     )
-    for t, c in zip(trials, confidences):
-        t["aid_confidence"] = c
+    for t, (shown, p_correct) in zip(trials, confidences):
+        t["aid_confidence"] = shown
+        t["aid_p_correct"] = p_correct
     return trials
 
 
@@ -1522,6 +1587,7 @@ def build_atc_trial(
     is_conflict_target: Optional[bool] = None,
     aid_correct: Optional[bool] = None,
     aid_confidence: Optional[int] = None,
+    aid_p_correct: Optional[float] = None,
     confidence_condition: Optional[str] = None,
     banner_layout: Optional["BannerClearLayout"] = None,
     enforce_banner_clearance: bool = True,
@@ -1713,6 +1779,7 @@ def build_atc_trial(
             auto_fail_prop=auto_fail_prop,
             auto_fail=auto_fail,
             aid_confidence=(int(aid_confidence) if (AUTOMATION_ON and aid_confidence is not None) else None),
+            aid_p_correct=(float(aid_p_correct) if (AUTOMATION_ON and aid_p_correct is not None) else None),
             confidence_condition=(confidence_condition if AUTOMATION_ON else None),
 
             stair_gap_nm=stair_gap_nm,
@@ -2248,8 +2315,24 @@ def confidence_display_state(trial: Optional["TrialSpec"] = None,
     return {"draw": True, "confidence": int(conf)}
 
 
-def confidence_bar_layout(font, *, center_x: int, top: int, value_text: str, scale=None):
-    """(label_rect, bar_rect, value_rect) of one confidence row, as draw_confidence_bar places them."""
+_CONF_SCALE_FONTS: Dict[int, Any] = {}
+
+
+def confidence_scale_font(scale=None):
+    """Font of the end labels under the confidence bar (cached by size)."""
+    size = max(9, (ui if scale is None else scale)(CONF_SCALE_FONT_BASE))
+    if size not in _CONF_SCALE_FONTS:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "Roboto-Light.ttf")
+        _CONF_SCALE_FONTS[size] = pygame.font.Font(path, size)
+    return _CONF_SCALE_FONTS[size]
+
+
+def confidence_bar_layout(font, *, center_x: int, top: int, value_text: str, scale=None) -> Dict[str, Any]:
+    """
+    Rects of one confidence row, as draw_confidence_bar places them: "label",
+    "bar", "value", "ticks" (one x per CONF_SCALE_TICKS), "ends" (one
+    [(text, rect), ...] list per CONF_SCALE_END_LABELS) and "bounds" (everything).
+    """
     if scale is None:
         scale = ui
     bar_w = max(40, scale(CONF_BAR_WIDTH_BASE))
@@ -2265,13 +2348,35 @@ def confidence_bar_layout(font, *, center_x: int, top: int, value_text: str, sca
     label_rect.midright = (bar_rect.left - gap, row_cy)
     value_rect = pygame.Rect((0, 0), font.size(value_text))
     value_rect.midleft = (bar_rect.right + gap, row_cy)
-    return label_rect, bar_rect, value_rect
+
+    def x_at(percent):
+        return bar_rect.left + int(round((bar_w - 1) * (float(percent) - 50.0) / 50.0))
+
+    tick_bottom = bar_rect.bottom + max(3, scale(CONF_SCALE_TICK_LEN_BASE))
+    small = confidence_scale_font(scale)
+    ends = []
+    for percent, *lines in CONF_SCALE_END_LABELS:
+        y, placed = tick_bottom, []
+        for text in lines:
+            rect = pygame.Rect((0, 0), small.size(text))
+            rect.midtop = (x_at(percent), y)
+            placed.append((text, rect))
+            y += small.get_ascent() + max(1, scale(2))
+        ends.append(placed)
+    end_rects = [rect for placed in ends for _, rect in placed]
+    return {
+        "label": label_rect, "bar": bar_rect, "value": value_rect,
+        "ticks": [x_at(v) for v in CONF_SCALE_TICKS], "tick_bottom": tick_bottom, "ends": ends,
+        "bounds": label_rect.unionall([bar_rect, value_rect, *end_rects]),
+    }
 
 
 def draw_confidence_bar(screen, font, *, center_x: int, top: int,
                         confidence: float, scale=None, fg=TEXT_COLOR) -> pygame.Rect:
     """
-    Draw one row: 'CONFIDENCE' [bar filled from 50% to 100%] '87%'.
+    Draw one row: 'CONFIDENCE' [bar filled from 50% to 100%] '87%', with a scale
+    under the bar: a tick every 10%, and labels at the two ends only
+    (50% Guess, 100% Certain).
     The bar is centred on center_x; returns the bounding rect of the whole row.
     """
     if scale is None:
@@ -2282,8 +2387,8 @@ def draw_confidence_bar(screen, font, *, center_x: int, top: int,
     value_text = f"{int(round(float(confidence)))}%"
     frac = (value - 50.0) / 50.0
 
-    label_rect, bar_rect, value_rect = confidence_bar_layout(
-        font, center_x=center_x, top=top, value_text=value_text, scale=scale)
+    layout = confidence_bar_layout(font, center_x=center_x, top=top, value_text=value_text, scale=scale)
+    bar_rect = layout["bar"]
     bar_w, bar_h = bar_rect.size
     label_surf = font.render("CONFIDENCE", True, fg)
     value_surf = font.render(value_text, True, fg)
@@ -2294,10 +2399,18 @@ def draw_confidence_bar(screen, font, *, center_x: int, top: int,
         fill_rect = pygame.Rect(bar_rect.left, bar_rect.top, int(round(bar_w * frac)), bar_h)
         pygame.draw.rect(screen, CONF_BAR_FILL_COLOR, fill_rect)
     pygame.draw.rect(screen, CONF_BAR_OUTLINE_COLOR, bar_rect, outline_w)
-    screen.blit(label_surf, label_rect)
-    screen.blit(value_surf, value_rect)
+    screen.blit(label_surf, layout["label"])
+    screen.blit(value_surf, layout["value"])
 
-    return label_rect.union(bar_rect).union(value_rect)
+    tick_w = max(1, scale(1))
+    for x in layout["ticks"]:
+        pygame.draw.line(screen, CONF_BAR_OUTLINE_COLOR, (x, bar_rect.bottom), (x, layout["tick_bottom"]), tick_w)
+    small = confidence_scale_font(scale)
+    for placed in layout["ends"]:
+        for text, rect in placed:
+            screen.blit(small.render(text, True, fg), rect)
+
+    return layout["bounds"]
 
 
 def aid_banner_rects(small_font, big_font, label: str, y: int):
@@ -2385,18 +2498,18 @@ def configure_banner_clearance(info_font, aid_label_font, aid_font) -> BannerCle
 def aid_banner_clear_rect(layout: BannerClearLayout) -> pygame.Rect:
     """
     Banner region the aircraft keep clear of: 'AID JUDGES:', the widest aid
-    label and the confidence row (at its widest value), at their drawn
-    positions. It is the same in every block, including blocks that show no
-    banner (CALIBRATION) or no confidence row (AID_NOCONF), so the geometry
-    distribution does not differ between blocks.
+    label and the confidence row with its scale (at its widest value), at their
+    drawn positions. It is the same in every block, including blocks that show no
+    banner (CALIBRATION) or no confidence row (MANUAL, AID_NOCONF), so the
+    geometry distribution does not differ between blocks.
     """
     rects = []
     for label in ("CONFLICT", "NON-CONF"):
         r1, r2 = aid_banner_rects(layout.aid_label_font, layout.aid_font, label, ui(AID_BANNER_Y_BASE))
         rects += [r1, r2]
-        rects += confidence_bar_layout(layout.aid_label_font, center_x=SCREEN_WIDTH // 2,
-                                       top=r2.bottom + ui(CONF_BAR_GAP_BASE),
-                                       value_text=CONF_BAR_WIDEST_VALUE_TEXT)
+        rects.append(confidence_bar_layout(layout.aid_label_font, center_x=SCREEN_WIDTH // 2,
+                                           top=r2.bottom + ui(CONF_BAR_GAP_BASE),
+                                           value_text=CONF_BAR_WIDEST_VALUE_TEXT)["bounds"])
     return rects[0].unionall(rects[1:])
 
 
@@ -3256,12 +3369,13 @@ def run_likert_question(screen, clock, font, item,
 
         pygame.display.flip()
 
-def run_questionnaire_intro_screen(screen, clock, font, title_font):
+def run_questionnaire_intro_screen(screen, clock, font, title_font, *, title=None, body=None):
     """
-    Pre-questionnaire instruction screen (VERTICALLY CENTERED).
+    Pre-questionnaire instruction screen (VERTICALLY CENTERED). The default
+    text introduces the post-block trust questions.
     """
-    title = "AUTOMATED DECISION AID"
-    body = (
+    title = "AUTOMATED DECISION AID" if title is None else title
+    body = body if body is not None else (
         "The following questionnaire relates to your trust in the Automated Decision Aid. "
         "For each item, the scale ranges from strongly disagree to strongly agree. "
         "Please indicate how much you agree or disagree with the following statements "
@@ -3392,11 +3506,47 @@ def get_postblock_slider_items(block_name: str):
     """
     name = str(block_name).strip().upper()
 
-    if name == "CALIBRATION":
+    if name in ("CALIBRATION", "MANUAL"):
         return SLIDER_ITEMS_MANUAL
-    if name in MAIN_BLOCK_NAMES:
+    if name in AIDED_BLOCK_NAMES:
         return SLIDER_ITEMS_AUTOMATION
     return []
+
+def run_propensity_questionnaire(screen, clock, font, title_font, label_font=None):
+    """
+    Propensity-to-trust items (PROPENSITY_ITEMS, fixed order) after an intro
+    screen. Returns one dict per item, or {"quit": True}.
+    """
+    intro = run_questionnaire_intro_screen(screen, clock, font, title_font,
+                                           title=PROPENSITY_INTRO_TITLE, body=PROPENSITY_INTRO_BODY)
+    if isinstance(intro, dict) and intro.get("quit"):
+        return {"quit": True}
+
+    responses = []
+    for idx, item in enumerate(PROPENSITY_ITEMS, start=1):
+        resp = run_likert_question(screen, clock, font, item,
+                                   scale_min=QUESTION_SCALE_MIN, scale_max=QUESTION_SCALE_MAX,
+                                   label_font=font if label_font is None else label_font, title_font=font)
+        if isinstance(resp, dict) and resp.get("quit"):
+            return {"quit": True}
+        value = int(resp)
+        responses.append({
+            "item_idx": idx,
+            "item_key": item["key"],
+            "question": item["question"],
+            "response": value,
+            "reverse_scored": int(item["reverse"]),
+            "response_scored": QUESTION_SCALE_MIN + QUESTION_SCALE_MAX - value if item["reverse"] else value,
+        })
+    return responses
+
+
+def find_propensity_files(results_dir: str, *, participant_tag: str, pilot: bool = False) -> List[str]:
+    """This participant's saved propensity files with the same pilot status."""
+    paths = glob.glob(os.path.join(results_dir, f"results_{participant_tag}_*{PROPENSITY_FILE_SUFFIX}"))
+    marker = f"_{PILOT_FILE_TAG}_"
+    return sorted(p for p in paths if (marker in os.path.basename(p)) == bool(pilot))
+
 
 def run_slider_question(screen, clock, font_title, font_body, item,
                         initial_value: int = 50,
@@ -3408,7 +3558,7 @@ def run_slider_question(screen, clock, font_title, font_body, item,
     Supports optional anchor labels via item["anchors"], e.g.
         "anchors": [
             (0,   "All incorrect"),
-            (50,  "Half correct and half incorrect"),
+            (50,  "Half correct and half incorrect\\n(guessing at random)"),
             (100, "All correct"),
         ]
 
@@ -3566,18 +3716,21 @@ def run_slider_question(screen, clock, font_title, font_body, item,
                     max(1, ui(2))
                 )
 
-                label_surf = anchor_font.render(str(anchor_text), True, TEXT_COLOR)
-                label_rect = label_surf.get_rect(midtop=(tx, labels_y))
+                line_y = labels_y
+                for text in str(anchor_text).split("\n"):
+                    label_surf = anchor_font.render(text, True, TEXT_COLOR)
+                    label_rect = label_surf.get_rect(midtop=(tx, line_y))
 
-                # Keep labels on screen
-                if label_rect.left < content_x:
-                    label_rect.left = content_x
-                if label_rect.right > content_x + content_w:
-                    label_rect.right = content_x + content_w
+                    # Keep labels on screen
+                    if label_rect.left < content_x:
+                        label_rect.left = content_x
+                    if label_rect.right > content_x + content_w:
+                        label_rect.right = content_x + content_w
 
-                screen.blit(label_surf, label_rect)
+                    screen.blit(label_surf, label_rect)
+                    line_y += anchor_font.get_linesize()
 
-            hint_y = track_y + ui(95)
+            hint_y = track_y + ui(110)
         else:
             # Hint line between slider and button
             hint_y = track_y + ui(38)
@@ -4712,7 +4865,7 @@ def run_trial(screen, clock, font, info_font, feedback_font,
         if shown and trial.aid_confidence is not None:
             result["aid_confidence"] = int(trial.aid_confidence)
             result["conf_target_mean"] = cond_spec.get("target_mean")
-            result["conf_target_r"] = CONFIDENCE_TARGET_R
+            result["aid_p_correct"] = "" if trial.aid_p_correct is None else float(trial.aid_p_correct)
 
     # Context
     if trial.context_id is not None:
@@ -4965,8 +5118,8 @@ class ATCLabApp:
             return [found]
 
         calibration = self._find_block("CALIBRATION")
-        aided = {name: self._find_block(name) for name in MAIN_BLOCK_NAMES}
-        missing = [name for name, block in [("CALIBRATION", calibration), *aided.items()] if block is None]
+        main_blocks = {name: self._find_block(name) for name in MAIN_BLOCK_NAMES}
+        missing = [name for name, block in [("CALIBRATION", calibration), *main_blocks.items()] if block is None]
         if missing:
             raise SystemExit(f"[BLOCKS] Missing block(s) in BLOCKS: {', '.join(missing)}")
 
@@ -4976,7 +5129,7 @@ class ATCLabApp:
             f"[CB-BLOCKS] participant_id={self.participant_id} => counterbalance row "
             f"{alloc['counterbalance_row']}, order #{alloc['condition_order_idx']}: {order_names}"
         )
-        return [calibration] + [aided[name] for name in order_names]
+        return [calibration] + [main_blocks[name] for name in order_names]
 
     def _counterbalance_allocation(self) -> Dict[str, Any]:
         if self.counterbalance is None:
@@ -5083,13 +5236,13 @@ class ATCLabApp:
         return int(PILOT_CALIB_SUMMARY_LAST_N) if self.pilot else int(CALIB_SUMMARY_LAST_N)
 
     def _block_n_trials(self, block: Dict[str, Any]) -> int:
-        """Trials for a block; --pilot shortens calibration and aided blocks."""
+        """Trials for a block; --pilot shortens calibration and the main blocks."""
         name = str(block.get("name", "")).upper()
         if self.pilot:
             if name == "CALIBRATION":
                 return int(PILOT_CALIBRATION_N_TRIALS)
             if name in MAIN_BLOCK_NAMES:
-                return int(PILOT_AIDED_BLOCK_N_TRIALS)
+                return int(PILOT_MAIN_BLOCK_N_TRIALS)
         return int(block.get("N_TRIALS", N_TRIALS))
 
     def _cache_calibration_doms_params(self, block_name: str):
@@ -5181,6 +5334,29 @@ class ATCLabApp:
             )
         )
         return False
+
+    def _run_propensity_flow(self) -> bool:
+        """Ask and save the propensity-to-trust items; True if the experimenter quit."""
+        responses = run_propensity_questionnaire(self.screen, self.clock, self.font, self.title_font,
+                                                 label_font=self.label_font)
+        if isinstance(responses, dict) and responses.get("quit"):
+            return True
+        self._ensure_results_dir()
+        out_path = os.path.join(RESULTS_DIR, f"results_{self.base_with_participant()}{PROPENSITY_FILE_SUFFIX}")
+        rows = [dict(r, participant_id=self._participant_value(), run_timestamp=self.run_ts, pilot=int(self.pilot))
+                for r in responses]
+        self._write_csv_rows(out_path=out_path, fieldnames=PROPENSITY_FIELDS, rows=rows)
+        print(f"Propensity to trust saved to: {out_path}")
+        return False
+
+    def run_propensity_only(self):
+        """--propensity: participant number, the propensity items, then exit (no trials)."""
+        pid_res = run_participant_number_screen(self.screen, self.clock, self.font)
+        if not (isinstance(pid_res, dict) and pid_res.get("quit")):
+            self.participant_id = int(pid_res["participant"])
+            self.participant_tag = f"p{self.participant_id:03d}"
+            self._run_propensity_flow()
+        pygame.quit()
 
     def _finalize_experiment(self, *, ran_multiple_blocks: bool):
         if ran_multiple_blocks:
@@ -5383,7 +5559,7 @@ class ATCLabApp:
 
     def compute_final_performance_score(self) -> float:
         """
-        Overall accuracy across the four aided blocks only.
+        Overall accuracy across the four main blocks (calibration excluded).
         Timeouts and missing responses count as incorrect.
         """
         score_blocks = set(MAIN_BLOCK_NAMES)
@@ -5538,6 +5714,7 @@ class ATCLabApp:
                 is_conflict_target=planned["is_conflict_target"],
                 aid_correct=planned["aid_correct"],
                 aid_confidence=planned["aid_confidence"],
+                aid_p_correct=planned["aid_p_correct"],
                 confidence_condition=CONFIDENCE_CONDITION,
             )
             banner_redraws += int(trial.banner_redraws or 0)
@@ -5584,6 +5761,7 @@ class ATCLabApp:
             [t["aid_confidence"] for t in sched],
             [bool(t["aid_correct"]) for t in sched],
         )
+        planned_p = [t["aid_p_correct"] for t in sched if t["aid_p_correct"] is not None]
 
         def _num(v):
             try:
@@ -5623,8 +5801,8 @@ class ATCLabApp:
             "aid_accuracy_setting": AUTOMATION_ACC,
             "aid_correct_planned_prop": _r(n_aid_correct / len(sched)) if sched else "",
             "conf_target_mean": "" if spec["target_mean"] is None else spec["target_mean"],
-            "conf_target_r": CONFIDENCE_TARGET_R if spec["shown"] else "",
-            "conf_class_sd_setting": "" if spec["sd"] is None else spec["sd"],
+            "conf_gamma": "" if spec["gamma"] is None else spec["gamma"],
+            "planned_p_correct_mean": _r(sum(planned_p) / len(planned_p)) if planned_p else "",
             "planned_mean": _r(planned["mean"]),
             "planned_r": _r(planned["r"]),
             "planned_mean_correct": _r(planned["mean_correct"]),
@@ -5823,6 +6001,14 @@ class ATCLabApp:
         blocks_to_run = self._resolve_blocks_to_run()
         self.save_display_check_csv()
 
+        # Normally answered before the instruction slides (--propensity); asked here
+        # if a session starts without saved answers.
+        if str(blocks_to_run[0][1].get("name", "")).upper() == "CALIBRATION" and not find_propensity_files(
+                RESULTS_DIR, participant_tag=self.participant_tag, pilot=self.pilot):
+            if self._run_propensity_flow():
+                pygame.quit()
+                return
+
         for loop_idx, (b_idx, block) in enumerate(blocks_to_run):
             is_last_block = (loop_idx == len(blocks_to_run) - 1)
             name = str(block.get("name", f"BLOCK{b_idx+1}"))
@@ -5904,7 +6090,7 @@ def parse_args():
         "--block",
         type=str,
         default=None,
-        help="Run only a single block by name (CALIBRATION/AID_NOCONF/AID_ALIGNED/AID_OVER/AID_UNDER). "
+        help="Run only a single block by name (CALIBRATION/MANUAL/AID_NOCONF/AID_ALIGNED/AID_UNDER). "
              "Example: --block CALIBRATION (leading '-' tolerated: --block -calibration)."
     )
     parser.add_argument(
@@ -5912,8 +6098,15 @@ def parse_args():
         action="store_true",
         default=False,
         help=(f"Short pilot session: {PILOT_CALIBRATION_N_TRIALS} calibration trials and "
-              f"{PILOT_AIDED_BLOCK_N_TRIALS} trials per aided block; output files are tagged "
+              f"{PILOT_MAIN_BLOCK_N_TRIALS} trials per main block; output files are tagged "
               f"_{PILOT_FILE_TAG}_ and pilot/real calibrations are never mixed."),
+    )
+    parser.add_argument(
+        "--propensity",
+        action="store_true",
+        default=False,
+        help="Ask the propensity-to-trust items only (before the instruction slides), save them and exit. "
+             "No trials run, so display timing is not verified.",
     )
     parser.add_argument("--fullscreen", action="store_true", default=True,
                     help="Run in fullscreen at the display's native resolution.")
@@ -5948,10 +6141,18 @@ def main():
     print(f"[DISPLAY] {SCREEN_WIDTH}x{SCREEN_HEIGHT} UI_SCALE={UI_SCALE:.3f} GEOM_SCALE={GEOM_SCALE:.3f}")
     print(f"[CLI] AUTOMATION_ON={AUTOMATION_ON} AUTOMATION_ACC={AUTOMATION_ACC} AUTOMATION_DELAY_SEC={AUTOMATION_DELAY_SEC}")
     if bool(getattr(args, "pilot", False)):
-        print(f"[CLI] PILOT session: calibration={PILOT_CALIBRATION_N_TRIALS}, aided blocks={PILOT_AIDED_BLOCK_N_TRIALS} trials")
+        print(f"[CLI] PILOT session: calibration={PILOT_CALIBRATION_N_TRIALS}, main blocks={PILOT_MAIN_BLOCK_N_TRIALS} trials")
 
     if args.seed is not None:
         random.seed(args.seed)
+
+    if args.propensity:
+        args.allow_no_vsync = True      # no response times are recorded
+        try:
+            ATCLabApp(False, args, drt_enabled=False, fullscreen=bool(args.fullscreen)).run_propensity_only()
+        finally:
+            pygame.quit()
+        return
 
     has_pm_design = (args.pm_prop is not None and args.pm_prop > 0.0)
     keys = set(response_keymap(has_pm_design))

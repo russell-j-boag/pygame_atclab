@@ -16,7 +16,7 @@ drop_pilot <- function(paths) {
 confidence_columns <- c(
   "counterbalance_row", "condition_order_idx", "block_order", "pilot",
   "confidence_condition", "aid_confidence", "aid_confidence_shown",
-  "conf_target_mean", "conf_target_r", "followed_aid"
+  "conf_target_mean", "aid_p_correct", "followed_aid"
 )
 dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 timing_audit_columns <- c(
@@ -270,3 +270,33 @@ display_checks <- if (length(display_files) > 0L) {
   tibble()
 }
 write_csv(display_checks, file.path(output_dir, "data_aid_confidence_display_checks.csv"))
+
+
+# 6) Collate propensity-to-trust answers ------------------------------------
+# One *_PROPENSITY.csv per participant, saved before the task (its run timestamp
+# usually differs from the session's). Kept for the participants selected in
+# step 1; if someone answered more than once, the most recent file is used.
+
+propensity_files <- drop_pilot(list.files(
+  input_dir,
+  pattern = "^results_.*_PROPENSITY\\.csv$",
+  full.names = TRUE
+))
+propensity_tbl <- tibble(path = propensity_files) %>%
+  mutate(
+    participant_id = str_extract(basename(path), "(?<=results_)[^_]+"),
+    mtime = file.info(path)$mtime
+  ) %>%
+  filter(participant_id %in% selected_trial_runs$participant_id) %>%
+  group_by(participant_id) %>%
+  slice_max(order_by = mtime, n = 1, with_ties = FALSE) %>%
+  ungroup()
+print(propensity_tbl)
+
+propensity <- if (nrow(propensity_tbl) > 0L) {
+  bind_rows(lapply(propensity_tbl$path, read_csv, show_col_types = FALSE,
+                   col_types = cols(.default = col_character())))
+} else {
+  tibble()
+}
+write_csv(propensity, file.path(output_dir, "data_aid_confidence_propensity.csv"))

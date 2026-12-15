@@ -39,7 +39,7 @@ from display_timing import SYNC_VERIFIED, create_task_display  # noqa: E402
 LATE_LIMIT_FRACTION = 0.01
 DRAW_LIMIT_FRACTION = 0.5
 TRIAL_SECONDS = 3.0
-CONDITIONS = ("aligned", "over", "under", "none")
+CONDITIONS = ("aligned", "under", "none")
 
 
 def _ptb_clock():
@@ -62,9 +62,8 @@ def example_trial(index):
     cond = CONDITIONS[index % len(CONDITIONS)]
     block = next(name for name, c in task.CONFIDENCE_CONDITION_BY_BLOCK.items() if c == cond)
     task.apply_block_settings(next(b for b in task.BLOCKS if b["name"] == block))
-    # Use a pilot-sized block: the confidence generator needs enough trials to hit its
-    # block-level mean/r tolerances (a 4-trial block cannot, e.g. in the 'over' condition).
-    n = task.PILOT_AIDED_BLOCK_N_TRIALS
+    # A pilot-sized block: the confidence generator needs enough trials to hit its mean tolerance.
+    n = task.PILOT_MAIN_BLOCK_N_TRIALS
     sched = task.build_block_schedule(n, automation_on=True, aid_acc=task.AID_ACCURACY,
                                       confidence_condition=cond)[index % n]
     return task.build_atc_trial(
