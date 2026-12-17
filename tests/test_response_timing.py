@@ -517,17 +517,17 @@ class TaskIntegrationTests(unittest.TestCase):
         # Aid-confidence design: 300 calibration trials, then four 400-trial blocks:
         # one unaided and three with an 80% aid that differ only in the confidence condition.
         self.assertEqual([b['name'] for b in task.BLOCKS],
-                         ['CALIBRATION','MANUAL','AID_NOCONF','AID_ALIGNED','AID_UNDER'])
+                         ['CALIBRATION','MANUAL','AID_NOCONF','AID_ALIGNED','AID_OVER'])
         self.assertEqual([b['N_TRIALS'] for b in task.BLOCKS],[300,400,400,400,400])
         self.assertEqual([b['AUTOMATION_ACC'] for b in task.BLOCKS],[1.,1.,.8,.8,.8])
         self.assertEqual([b['AUTOMATION_ON'] for b in task.BLOCKS],[False,False,True,True,True])
         self.assertEqual([b['CONFIDENCE_CONDITION'] for b in task.BLOCKS],
-                         [None,None,'none','aligned','under'])
+                         [None,None,'none','aligned','over'])
         self.assertEqual([b['STAIRCASE_ON'] for b in task.BLOCKS],[True,False,False,False,False])
         self.assertTrue(all(b['TARGET_ACC']==.8 and not b['DRT_ON'] for b in task.BLOCKS))
         self.assertEqual(task.DEADLINE_SEC,10.)
         self.assertEqual({k:v['target_mean'] for k,v in task.CONFIDENCE_CONDITIONS.items()},
-                         {'none':None,'aligned':80.,'under':65.})
+                         {'none':None,'aligned':80.,'over':95.})
         orders={tuple(task.counterbalanced_block_ordering(pid)[0]) for pid in range(1,49)}
         self.assertEqual(len(orders),24)
         self.assertEqual(task.COUNTERBALANCE_CYCLE_N,48)

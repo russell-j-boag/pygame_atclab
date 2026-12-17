@@ -5,7 +5,7 @@ Writes, for conflict and non-conflict example trials:
   - calibration frames (no aid, as in the unaided CALIBRATION block),
   - manual frames (the masked ######## string, as in the MANUAL block), and
   - one aided frame per confidence condition (AID_NOCONF the aid label only, with
-    no confidence row; AID_ALIGNED / AID_UNDER bar + number at the block mean).
+    no confidence row; AID_ALIGNED / AID_OVER bar + number at the block mean).
 
 Example:
 

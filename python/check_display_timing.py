@@ -39,7 +39,7 @@ from display_timing import SYNC_VERIFIED, create_task_display  # noqa: E402
 LATE_LIMIT_FRACTION = 0.01
 DRAW_LIMIT_FRACTION = 0.5
 TRIAL_SECONDS = 3.0
-CONDITIONS = ("aligned", "under", "none")
+CONDITIONS = ("aligned", "over", "none")
 
 
 def _ptb_clock():

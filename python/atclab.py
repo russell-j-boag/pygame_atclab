@@ -68,7 +68,7 @@ DOMS_EPS_NM = 1e-6       # small buffer to avoid 5nm exactly
 #   MANUAL      - no aid; the banner shows only a masked '########' string
 #   AID_NOCONF  - aid without confidence (no confidence row: the aid label only)
 #   AID_ALIGNED - aid with honest confidence: advice shown at x% is right x% of the time (mean 80%)
-#   AID_UNDER   - aid with the same confidence squeezed downwards (underconfident; mean 65%)
+#   AID_OVER    - aid with the same confidence pushed upwards (overconfident; mean 95%)
 # The aid is 80% accurate in every aided block.
 
 CALIBRATION_N_TRIALS = 300
@@ -86,8 +86,8 @@ PILOT_FILE_TAG = "PILOT"
 # p = .5 + .5u, with u ~ Beta and mean(p) = AID_ACCURACY. p is drawn given the
 # trial's scheduled correctness, so the exact correct/incorrect counts stay and
 # P(advice right | p) = p. Displayed confidence is 100 * (.5 + .5 * u**gamma):
-# gamma = 1 shows p itself (aligned); gamma > 1 keeps the trial order but lowers
-# the values (underconfident). See generate_confidence_schedule().
+# gamma = 1 shows p itself (aligned); gamma < 1 keeps the trial order but raises
+# the values (overconfident). See generate_confidence_schedule().
 CONFIDENCE_TRUE_SD = 0.12        # SD of p across trials
 CONFIDENCE_MEAN_TOLERANCE = 0.5  # accepted block mean of the displayed values: target +/- tolerance
 CONFIDENCE_MIN = 50              # displayed confidence range (integer %)
@@ -96,15 +96,15 @@ CONFIDENCE_MAX = 99
 CONFIDENCE_CONDITIONS = {
     "none":    {"shown": False, "target_mean": None, "gamma": None},
     "aligned": {"shown": True,  "target_mean": 80.0, "gamma": 1.0},
-    "under":   {"shown": True,  "target_mean": 65.0, "gamma": 3.2},
+    "over":    {"shown": True,  "target_mean": 95.0, "gamma": 0.175},
 }
 
-MAIN_BLOCK_NAMES = ("MANUAL", "AID_NOCONF", "AID_ALIGNED", "AID_UNDER")
-AIDED_BLOCK_NAMES = ("AID_NOCONF", "AID_ALIGNED", "AID_UNDER")
+MAIN_BLOCK_NAMES = ("MANUAL", "AID_NOCONF", "AID_ALIGNED", "AID_OVER")
+AIDED_BLOCK_NAMES = ("AID_NOCONF", "AID_ALIGNED", "AID_OVER")
 CONFIDENCE_CONDITION_BY_BLOCK = {
     "AID_NOCONF": "none",
     "AID_ALIGNED": "aligned",
-    "AID_UNDER": "under",
+    "AID_OVER": "over",
 }
 
 # ---------------- Counterbalancing ----------------------------------------
@@ -258,7 +258,7 @@ _CONFIDENCE_SHOWN_SLIDE = {
 _CONFIDENCE_RESET_SLIDE = {
     "title": "",
     "body": (
-        "The automation's confidence can vary from trial to trial. "
+        "The automation's confidence will change from trial to trial. "
         "Its accuracy is the same in every block where it gives advice, "
         "but how confident it says it is can differ between blocks. "
         "Please judge its confidence afresh in this block."
@@ -297,7 +297,7 @@ BLOCK_INSTRUCTIONS = {
     ],
     "AID_NOCONF": [_AID_INTRO_SLIDE, _CONFIDENCE_HIDDEN_SLIDE, _AID_RESPONSIBILITY_SLIDE],
     "AID_ALIGNED": _CONFIDENCE_BLOCK_SLIDES,
-    "AID_UNDER": _CONFIDENCE_BLOCK_SLIDES,
+    "AID_OVER": _CONFIDENCE_BLOCK_SLIDES,
 }
 
 
@@ -444,14 +444,17 @@ SLIDER_ITEMS_MANUAL = [
         "key": "perc_self_correct",
         "question": "For your responses, what percentage do you think were correct in the preceding block of trials?",
         "anchors": ACCURACY_SLIDER_ANCHORS,
+        "italic": ("your",),
     },
 ]
 
+# On screen, the words in `italic` are in italics (draw_question_line); `question` is saved as plain text.
 SLIDER_ITEMS_AUTOMATION = [
     {
         "key": "perc_auto_correct",
         "question": "For the automation's recommendations, what percentage do you think were correct in the preceding block of trials?",
         "anchors": ACCURACY_SLIDER_ANCHORS,
+        "italic": ("automation's",),
     },
 ]
 
@@ -515,7 +518,7 @@ PROPENSITY_ITEMS = [
     {"key": "ptt_little_knowledge", "reverse": False,
      "question": "I am likely to trust a machine even when I have little knowledge about it."},
 ]
-PROPENSITY_INTRO_TITLE = "ABOUT YOU"
+PROPENSITY_INTRO_TITLE = "TRUST IN MACHINES"
 PROPENSITY_INTRO_BODY = (
     "Before you begin, please tell us how you feel about machines in general. "
     "For each item, the scale ranges from strongly disagree to strongly agree. "
@@ -1087,7 +1090,7 @@ def draw_p_correct(aid_correct: bool, rng, params: Optional[tuple] = None) -> fl
 
 
 def displayed_confidence(p_correct: float, gamma: float) -> int:
-    """Integer % shown for a trial: p itself when gamma is 1, lower when gamma > 1."""
+    """Integer % shown for a trial: p itself when gamma is 1, higher when gamma < 1."""
     u = clamp(2.0 * float(p_correct) - 1.0, 0.0, 1.0)
     return int(clamp(_round_half_up(100.0 * (0.5 + 0.5 * u ** float(gamma))), CONFIDENCE_MIN, CONFIDENCE_MAX))
 
@@ -2913,6 +2916,46 @@ def draw_instruction_line(screen, font, line, y, default_color=TEXT_COLOR):
     rect = surf.get_rect(midtop=(SCREEN_WIDTH // 2, int(y)))
     screen.blit(surf, rect)
 
+TRAILING_PUNCT = ".,;:!?)]}\"'"
+
+
+def question_line_segments(line, italic_words=()):
+    """Split a line into [text, italic] runs, the words in italic_words (trailing punctuation aside) italic."""
+    segments = [["", False]]
+    for i, token in enumerate(str(line).split(" ")):
+        word = token.rstrip(TRAILING_PUNCT)
+        parts = [(word, True), (token[len(word):], False)] if word in italic_words else [(token, False)]
+        if i:
+            parts.insert(0, (" ", False))
+        for text, italic in parts:
+            if segments[-1][1] == italic:
+                segments[-1][0] += text
+            else:
+                segments.append([text, italic])
+    return [(text, italic) for text, italic in segments if text]
+
+
+def draw_question_line(screen, font, line, y, italic_words=(), default_color=TEXT_COLOR):
+    """
+    draw_instruction_line with the words in italic_words in italics. An italic word
+    keeps its upright width (its slant overhangs into the next space, as in real
+    italics), so the line wraps and centres as it does in upright text.
+    """
+    segments = question_line_segments(line, italic_words)
+    if not any(italic for _, italic in segments):
+        draw_instruction_line(screen, font, line, y, default_color=default_color)
+        return
+    x = SCREEN_WIDTH // 2 - sum(font.size(text)[0] for text, _ in segments) // 2
+    for text, italic in segments:
+        font.italic = italic
+        try:
+            surf = font.render(text, True, default_color)
+        finally:
+            font.italic = False
+        screen.blit(surf, (x, int(y)))
+        x += font.size(text)[0]
+
+
 def draw_centered_instruction_screen(
     screen,
     title_font,
@@ -3667,7 +3710,7 @@ def run_slider_question(screen, clock, font_title, font_body, item,
             if line == "":
                 y += line_spacing
                 continue
-            draw_instruction_line(screen, font_body, line, y)
+            draw_question_line(screen, font_body, line, y, italic_words=item.get("italic", ()))
             y += line_spacing
 
         # Current value above slider
@@ -6090,7 +6133,7 @@ def parse_args():
         "--block",
         type=str,
         default=None,
-        help="Run only a single block by name (CALIBRATION/MANUAL/AID_NOCONF/AID_ALIGNED/AID_UNDER). "
+        help="Run only a single block by name (CALIBRATION/MANUAL/AID_NOCONF/AID_ALIGNED/AID_OVER). "
              "Example: --block CALIBRATION (leading '-' tolerated: --block -calibration)."
     )
     parser.add_argument(

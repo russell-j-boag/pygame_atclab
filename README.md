@@ -13,7 +13,7 @@ accurate aid gives a recommendation, plus a confidence display in some blocks.
 | `MANUAL` | 400 | none | none (a masked `########` string in the banner, to be ignored) |
 | `AID_NOCONF` | 400 | 80% | none (the aid label only, no confidence row) |
 | `AID_ALIGNED` | 400 | 80% | bar + number, honest: advice shown at x% is right x% of the time (mean 80%) |
-| `AID_UNDER` | 400 | 80% | bar + number, the same confidence shown lower (mean 65%, underconfident) |
+| `AID_OVER` | 400 | 80% | bar + number, the same confidence shown higher (mean 95%, overconfident) |
 
 - 1,900 trials in total. `CALIBRATION` always comes first. The participant's
   calibration DOMS summary sets trial difficulty for all four main blocks.
@@ -33,8 +33,9 @@ accurate aid gives a recommendation, plus a confidence display in some blocks.
   that its advice is right, p = .5 + .5u with u from a Beta distribution (mean p
   .80, SD .12). p is drawn given the trial's scheduled correctness, so the exact
   counts stay and advice with chance p is right p of the time. `AID_ALIGNED`
-  shows p; `AID_UNDER` shows .5 + .5u^3.2, which keeps the order of trials but
-  lowers the values. Shown values are whole percentages from 50 to 99, and whole
+  shows p; `AID_OVER` shows .5 + .5u^0.175, which keeps the order of trials but
+  raises the values (90% of trials show 90-99%, where the advice is right about
+  82% of the time; about a fifth show the 99% cap). Shown values are whole percentages from 50 to 99, and whole
   blocks are redrawn until the shown mean is within ±0.5 of the target. The
   correlation between shown confidence and aid correctness is about .30. (Earlier
   versions fixed it at .90, which gave errors away: a simple cutoff on the shown
@@ -53,7 +54,7 @@ accurate aid gives a recommendation, plus a confidence display in some blocks.
   a re-draw; the console logs the count per block (it is not a CSV column).
 - Participants are told, before each confidence block, that the aid's accuracy is
   the same in every block where it gives advice but that how confident it says it
-  is can differ between blocks. They are never told which block is underconfident.
+  is can differ between blocks. They are never told which block is overconfident.
 - **Propensity to trust** (Merritt et al., 2013; six items, 1-5 agreement) is asked
   once, before the instruction slides (`run_propensity()`). A session that starts
   without saved answers asks the items before its first block. The items, their
@@ -71,7 +72,7 @@ run_propensity()              # propensity-to-trust items (participant number, s
 run_instructions()            # instruction slides
 run_atclab()                  # full session; enter participant number on screen
 run_atclab(pilot = TRUE)      # short pilot: 40 calibration + 20 per main block
-run_atclab(block = "AID_UNDER")  # single block (uses the latest saved calibration)
+run_atclab(block = "AID_OVER")   # single block (uses the latest saved calibration)
 ```
 
 Or run `1-run_atclab.R`. Run `0-setup_pygame.R` once to create the `r-pygame`

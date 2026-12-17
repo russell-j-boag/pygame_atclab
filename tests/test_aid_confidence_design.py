@@ -34,7 +34,7 @@ import atclab as task
 from test_response_timing import FakeTiming
 
 
-CONDITIONS = ("aligned", "under")
+CONDITIONS = ("aligned", "over")
 
 
 def stats_for(schedule):
@@ -109,17 +109,18 @@ class ConfidenceTests(unittest.TestCase):
             self.assertEqual(t["aid_confidence"],
                              min(99, max(50, math.floor(100 * t["aid_p_correct"] + .5))))
 
-    def test_underconfident_shows_the_same_chances_lower(self):
-        trials = self.schedules("under", 60)
+    def test_overconfident_shows_the_same_chances_higher(self):
+        trials = self.schedules("over", 60)
         # The true chances are as in the aligned condition ...
         self.assertAlmostEqual(sum(t["aid_p_correct"] for t in trials) / len(trials), task.AID_ACCURACY, delta=.01)
-        # ... every trial is shown at or below its true chance, in the same order ...
+        # ... every trial is shown at or above its true chance (up to the 99% cap), in the same order ...
         ranked = sorted(trials, key=lambda t: t["aid_p_correct"])
         self.assertTrue(all(x["aid_confidence"] <= y["aid_confidence"] for x, y in zip(ranked, ranked[1:])))
-        self.assertTrue(all(t["aid_confidence"] <= 100 * t["aid_p_correct"] + .5 for t in trials))
-        # ... so advice is right more often than it says.
-        band = [t for t in trials if 60 <= t["aid_confidence"] < 70]
-        self.assertGreater(sum(t["aid_correct"] for t in band) / len(band), .78)
+        self.assertTrue(all(t["aid_confidence"] >= min(task.CONFIDENCE_MAX, 100 * t["aid_p_correct"] - .5)
+                            for t in trials))
+        # ... so advice is right less often than it says.
+        band = [t for t in trials if 90 <= t["aid_confidence"] <= 99]
+        self.assertLess(sum(t["aid_correct"] for t in band) / len(band), .86)
 
     def test_block_statistics_across_many_seeds(self):
         for cond in CONDITIONS:
@@ -163,7 +164,7 @@ class ConfidenceTests(unittest.TestCase):
         t = types.SimpleNamespace(aid_confidence=None, confidence_condition=None)
         self.assertEqual(task.confidence_display_state(t), {"draw": False, "confidence": None})
         # A shown condition without a value is a schedule error, not an empty row.
-        t = types.SimpleNamespace(aid_confidence=None, confidence_condition="under")
+        t = types.SimpleNamespace(aid_confidence=None, confidence_condition="over")
         with self.assertRaises(ValueError):
             task.confidence_display_state(t)
 
@@ -544,9 +545,19 @@ class BlockIntegrationTests(unittest.TestCase):
             ("perc_auto_correct", "For the automation's recommendations, what percentage do you think were correct "
                                   "in the preceding block of trials?")])
 
+    def test_post_block_slider_italics(self):
+        """Same in all four tasks: "your" and "automation's" in italics on screen; saved text stays plain."""
+        self.assertEqual([(i["key"], i["italic"]) for i in task.SLIDER_ITEMS_MANUAL + task.SLIDER_ITEMS_AUTOMATION],
+                         [("perc_self_correct", ("your",)), ("perc_auto_correct", ("automation's",))])
+        self.assertEqual(task.question_line_segments("For the automation's recommendations, what", ("automation's",)),
+                         [("For the ", False), ("automation's", True), (" recommendations, what", False)])
+        self.assertEqual(task.question_line_segments("For your, responses", ("your",)),
+                         [("For ", False), ("your", True), (", responses", False)])
+        self.assertEqual(task.question_line_segments("No match here", ("your",)), [("No match here", False)])
+
     def test_aid_following_policy_and_full_size_block(self):
         timing = AutoResponder(policy="aid")
-        app = self.run_block("AID_UNDER", timing, pilot=False)
+        app = self.run_block("AID_OVER", timing, pilot=False)
         rows = app.results
         self.assertEqual(len(rows), 400)
         self.assertEqual(sum(int(r["aid_correct"]) for r in rows), 320)
@@ -554,7 +565,7 @@ class BlockIntegrationTests(unittest.TestCase):
         self.assertEqual(sum(r["correct"] for r in rows), 320)
         st = task.confidence_schedule_stats([r["aid_confidence"] for r in rows],
                                             [r["aid_correct"] == 1 for r in rows])
-        self.assertLessEqual(abs(st["mean"] - 65), .5)
+        self.assertLessEqual(abs(st["mean"] - 95), .5)
 
 
 class SessionIntegrationTests(unittest.TestCase):
@@ -691,7 +702,7 @@ class SessionIntegrationTests(unittest.TestCase):
             enter(patch.object(task.ATCLabApp, "run", side_effect=AssertionError("no session")))
             enter(patch.object(pygame, "quit", lambda: None))
             task.main()
-            self.assertEqual(intro.call_args.kwargs["title"], "ABOUT YOU")
+            self.assertEqual(intro.call_args.kwargs["title"], "TRUST IN MACHINES")
             files = list(Path(td).iterdir())
             self.assertEqual(len(files), 1)
             self.assertRegex(files[0].name, r"^results_p012_\d{8}_\d{6}_PROPENSITY\.csv$")

@@ -7,13 +7,13 @@
   "aided_blocks": [
     "AID_NOCONF",
     "AID_ALIGNED",
-    "AID_UNDER"
+    "AID_OVER"
   ],
   "calibration_block": "CALIBRATION",
   "confidence_condition_by_block": {
     "AID_ALIGNED": "aligned",
     "AID_NOCONF": "none",
-    "AID_UNDER": "under"
+    "AID_OVER": "over"
   },
   "confidence_conditions": {
     "aligned": {
@@ -26,10 +26,10 @@
       "shown": false,
       "target_mean": null
     },
-    "under": {
-      "gamma": 3.2,
+    "over": {
+      "gamma": 0.175,
       "shown": true,
-      "target_mean": 65.0
+      "target_mean": 95.0
     }
   },
   "confidence_mean_tolerance": 0.5,
@@ -45,20 +45,20 @@
     "MANUAL",
     "AID_NOCONF",
     "AID_ALIGNED",
-    "AID_UNDER"
+    "AID_OVER"
   ],
   "n_trials": {
     "full": {
       "AID_ALIGNED": 400,
       "AID_NOCONF": 400,
-      "AID_UNDER": 400,
+      "AID_OVER": 400,
       "CALIBRATION": 300,
       "MANUAL": 400
     },
     "pilot": {
       "AID_ALIGNED": 20,
       "AID_NOCONF": 20,
-      "AID_UNDER": 20,
+      "AID_OVER": 20,
       "CALIBRATION": 40,
       "MANUAL": 20
     }

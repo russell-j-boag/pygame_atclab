@@ -21,7 +21,7 @@ validate_block <- function(block) {
   
   b <- toupper(trimws(block))
   
-  valid <- c("CALIBRATION", "MANUAL", "AID_NOCONF", "AID_ALIGNED", "AID_UNDER")
+  valid <- c("CALIBRATION", "MANUAL", "AID_NOCONF", "AID_ALIGNED", "AID_OVER")
   
   if (!(b %in% valid)) {
     stop(
@@ -175,7 +175,7 @@ run_atclab <- function(n_trials         = 20,
 # run_atclab(block = "MANUAL")
 # run_atclab(block = "AID_NOCONF")
 # run_atclab(block = "AID_ALIGNED")
-# run_atclab(block = "AID_UNDER")
+# run_atclab(block = "AID_OVER")
 #
 # # Short pilot session (files tagged _PILOT_):
 # run_propensity(pilot = TRUE)

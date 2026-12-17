@@ -126,11 +126,11 @@ behaviour (the trial counter is on screen):
 After the session, check the resume path for the block you cut short:
 
 ```r
-run_atclab(pilot = TRUE, block = "AID_UNDER")    # use the block truncated in (f)
+run_atclab(pilot = TRUE, block = "AID_OVER")     # use the block truncated in (f)
 ```
 
 The console should print `Loaded CALIBRATION DOMS params from disk` and write
-`results_p999_<new timestamp>_PILOT_b01_AID_UNDER.csv` (one 20-trial block).
+`results_p999_<new timestamp>_PILOT_b01_AID_OVER.csv` (one 20-trial block).
 
 **Known limitation:** `collate_data.R` collates the most recent `b00_ALL` file per
 participant. A block re-run on its own writes per-block files only, and these must

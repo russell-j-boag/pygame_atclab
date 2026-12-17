@@ -285,7 +285,7 @@ SLIDES = [
         "center_title": True,
         "small_body": True,
         "body": (
-            "The automation's confidence can vary from trial to trial. "
+            "The automation's confidence will change from trial to trial. "
             "Its accuracy is the same in every block where it gives advice, "
             "but how confident it says it is can differ between blocks. "
             "Please judge its confidence afresh in each block.\n\n"
