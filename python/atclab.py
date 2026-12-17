@@ -455,14 +455,17 @@ SLIDER_ITEMS_MANUAL = [
         "key": "perc_self_correct",
         "question": "For your responses, what percentage do you think were correct in the preceding block of trials?",
         "anchors": ACCURACY_SLIDER_ANCHORS,
+        "italic": ("your",),
     },
 ]
 
+# On screen, the words in `italic` are in italics (draw_question_line); `question` is saved as plain text.
 SLIDER_ITEMS_AUTOMATION = [
     {
         "key": "perc_auto_correct",
         "question": "For the automation's recommendations, what percentage do you think were correct in the preceding block of trials?",
         "anchors": ACCURACY_SLIDER_ANCHORS,
+        "italic": ("automation's",),
     },
 ]
 
@@ -2570,6 +2573,46 @@ def draw_instruction_line(screen, font, line, y, default_color=TEXT_COLOR):
     rect = surf.get_rect(midtop=(SCREEN_WIDTH // 2, int(y)))
     screen.blit(surf, rect)
 
+TRAILING_PUNCT = ".,;:!?)]}\"'"
+
+
+def question_line_segments(line, italic_words=()):
+    """Split a line into [text, italic] runs, the words in italic_words (trailing punctuation aside) italic."""
+    segments = [["", False]]
+    for i, token in enumerate(str(line).split(" ")):
+        word = token.rstrip(TRAILING_PUNCT)
+        parts = [(word, True), (token[len(word):], False)] if word in italic_words else [(token, False)]
+        if i:
+            parts.insert(0, (" ", False))
+        for text, italic in parts:
+            if segments[-1][1] == italic:
+                segments[-1][0] += text
+            else:
+                segments.append([text, italic])
+    return [(text, italic) for text, italic in segments if text]
+
+
+def draw_question_line(screen, font, line, y, italic_words=(), default_color=TEXT_COLOR):
+    """
+    draw_instruction_line with the words in italic_words in italics. An italic word
+    keeps its upright width (its slant overhangs into the next space, as in real
+    italics), so the line wraps and centres as it does in upright text.
+    """
+    segments = question_line_segments(line, italic_words)
+    if not any(italic for _, italic in segments):
+        draw_instruction_line(screen, font, line, y, default_color=default_color)
+        return
+    x = SCREEN_WIDTH // 2 - sum(font.size(text)[0] for text, _ in segments) // 2
+    for text, italic in segments:
+        font.italic = italic
+        try:
+            surf = font.render(text, True, default_color)
+        finally:
+            font.italic = False
+        screen.blit(surf, (x, int(y)))
+        x += font.size(text)[0]
+
+
 def draw_centered_instruction_screen(
     screen,
     title_font,
@@ -3268,7 +3311,7 @@ def run_slider_question(screen, clock, font_title, font_body, item,
             if line == "":
                 y += line_spacing
                 continue
-            draw_instruction_line(screen, font_body, line, y)
+            draw_question_line(screen, font_body, line, y, italic_words=item.get("italic", ()))
             y += line_spacing
 
         # Current value above slider

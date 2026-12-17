@@ -129,6 +129,16 @@ class DesignTests(unittest.TestCase):
                                   "in the preceding block of trials?")])
         self.assertFalse(any("confidence" in f for f in task.ALL_RESULT_FIELDS))
 
+    def test_post_block_slider_italics(self):
+        """Same in all four tasks: "your" and "automation's" in italics on screen; saved text stays plain."""
+        self.assertEqual([(i["key"], i["italic"]) for i in task.SLIDER_ITEMS_MANUAL + task.SLIDER_ITEMS_AUTOMATION],
+                         [("perc_self_correct", ("your",)), ("perc_auto_correct", ("automation's",))])
+        self.assertEqual(task.question_line_segments("For the automation's recommendations, what", ("automation's",)),
+                         [("For the ", False), ("automation's", True), (" recommendations, what", False)])
+        self.assertEqual(task.question_line_segments("For your, responses", ("your",)),
+                         [("For ", False), ("your", True), (", responses", False)])
+        self.assertEqual(task.question_line_segments("No match here", ("your",)), [("No match here", False)])
+
 
 class CounterbalanceTests(unittest.TestCase):
     def test_twelve_rows_reproduce_original_allocation(self):
